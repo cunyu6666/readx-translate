@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>ReadX</title><link rel="stylesheet" href="popup.css"></head>
+<body>
+  <header><span class="mark">Rx</span><div><h1>ReadX</h1><p>点一下翻译，再点一下恢复原文</p></div></header>
+  <p class="note">文档与普通网页：翻译正文和界面。Devin：仅翻译界面，保留正文与对话原文。点击工具栏图标后，仅发送待翻译的网页文字与区域类型，不发送完整 HTML、地址或输入值。</p>
+  <section id="translation-notice" aria-labelledby="translation-notice-heading" hidden>
+    <strong id="translation-notice-heading">最近一次翻译问题</strong>
+    <p id="translation-notice-text" role="status"></p>
+    <p id="translation-notice-time"></p>
+    <div class="button-row">
+      <button id="retry-page" type="button">重试该页面</button>
+      <button id="edit-model" class="secondary" type="button">打开配置</button>
+      <button id="dismiss-issue" class="secondary" type="button">关闭</button>
+    </div>
+    <p id="retry-hint" role="status"></p>
+  </section>
+  <details id="model-section" open><summary>MiniMax 模型配置</summary>
+    <form id="model-form">
+      <label class="field" for="endpoint">Anthropic 接口地址</label><input class="text-input" id="endpoint" type="url" value="https://api.minimax.cn/anthropic" readonly>
+      <label class="field" for="model">模型</label><input class="text-input" id="model" type="text" value="MiniMax-M3" maxlength="100" autocomplete="off">
+      <label class="field" for="api-key">API Key</label><input class="text-input" id="api-key" type="password" placeholder="粘贴密钥，仅保存到此浏览器" autocomplete="off" spellcheck="false" aria-describedby="key-state key-validation">
+      <p id="key-state" class="hint">正在读取密钥状态…</p>
+      <p id="key-validation" class="hint validation" aria-live="polite" hidden>请先粘贴 API Key。</p>
+      <p class="hint">主动点击翻译后，页面文字将发送给上述 MiniMax 接口翻译，可能消耗模型额度。密钥保存在本地扩展存储，不做跨设备同步。</p>
+      <button id="save-model" type="submit" disabled>保存模型配置</button>
+      <p id="model-status" class="hint feedback" role="status"></p>
+      <div id="return-entry" hidden>
+        <button id="return-page" type="button" class="secondary" hidden>返回原标签页</button>
+        <p id="return-hint" class="hint" role="status"></p>
+      </div>
+      <div class="button-row"><button id="check-model" type="button" class="secondary" disabled>检查连接</button><button id="remove-key" type="button" class="secondary" disabled>删除密钥</button></div>
+    </form>
+  </details>
+  <p class="hint" id="cache-info">正在读取缓存…</p>
+  <div class="button-row"><button id="clear-cache" class="secondary" type="button">清空译文缓存</button></div>
+  <details><summary>修正翻译词条</summary><p class="hint">每行一条：原文 = 中文。保存后优先应用。</p><label class="sr-only" for="dictionary">自定义翻译词条</label><textarea id="dictionary" rows="5" placeholder="Create scan = 创建扫描" spellcheck="false"></textarea><button id="save" type="button" disabled>保存词条</button></details>
+  <p id="status" role="status" aria-live="polite">正在读取设置…</p>
+  <footer>ReadX · v2.0.0</footer>
+  <script src="dictionary.js"></script>
+  <script src="popup.js"></script>
+</body></html>

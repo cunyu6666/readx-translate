@@ -1,0 +1,28 @@
+globalThis.READX_DICTIONARY = Object.freeze({
+  "Save": "保存",
+  "Cancel": "取消",
+  "Settings": "设置",
+  "Search": "搜索",
+  "Next": "下一步",
+  "Previous": "上一步",
+  "Close": "关闭"
+});
+
+globalThis.READX_ERROR_TEXT = Object.freeze({
+  NOT_CONFIGURED: '请先在设置中填写并保存 MiniMax API Key。',
+  AUTH_OR_NETWORK_BLOCKED: '接口拒绝访问，请检查密钥、账户权限或公司网络策略。',
+  NETWORK_ERROR: '无法连接翻译接口，请检查网络后重试。',
+  RATE_LIMIT: '翻译请求太频繁，请稍后重试。',
+  TIMEOUT: '翻译请求超时，请稍后重试。',
+  INVALID_RESPONSE: '模型返回的内容未通过校验，请重试。',
+  TRUNCATED: '模型输出被截断，请重试。',
+  INVALID_ENDPOINT: '接口地址不正确。',
+  CACHE_WRITE_FAILED: '未能保存译文缓存，请重试。',
+  SETTINGS_CHANGED: '模型配置已更改，请重试。',
+  OVERFLOW: '待翻译内容较多，部分文字未入队。重试可继续翻译剩余内容。'
+});
+globalThis.READX_ERROR_MESSAGE = code => Object.hasOwn(globalThis.READX_ERROR_TEXT, code)
+  ? globalThis.READX_ERROR_TEXT[code]
+  : /^HTTP_5\d\d$/.test(code) ? '翻译服务暂时不可用，请稍后重试。'
+    : /^HTTP_\d{3}$/.test(code) ? '翻译接口未接受请求，请检查模型配置或稍后重试。'
+      : '操作未完成，请稍后重试。';

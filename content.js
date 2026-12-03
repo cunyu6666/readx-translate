@@ -1,0 +1,396 @@
+(() => {
+  'use strict';
+  if (globalThis.__readxLoaded) return;
+  globalThis.__readxLoaded = true;
+  const attributes = ['placeholder', 'title', 'aria-label', 'alt'];
+  const isDevin = location.hostname === 'app.devin.ai';
+  // Reading pages include prose; Devin keeps authored content in its original language.
+  const excluded = 'script,style,noscript,template,textarea,input,pre,code,kbd,samp,svg,math,[contenteditable]:not([contenteditable="false"]),[translate="no"],.notranslate,.monaco-editor,.cm-editor,[data-readx-ignore],[data-devin-zh-ignore]'
+    + (isDevin ? ',.prose,.markdown,[data-message-author-role]' : '');
+  const textRecords = new Map();
+  const attributeRecords = new Map();
+  let enabled = false;
+  let dictionary = new Map();
+  let pending = new Set();
+  let timer = null;
+  let epoch = 0;
+  const engine = globalThis.READX_ENGINE;
+
+  function contextFor(element) {
+    const nav = element?.closest('nav,aside,[role="navigation"],[aria-label="Session navigation"]');
+    const isLinear = location.hostname === 'linear.app' || location.hostname.endsWith('.linear.app');
+    if (nav) return isLinear ? 'linear:navigation' : 'global:navigation';
+    const region = element?.closest('[role="dialog"],[role="alertdialog"]') ? 'dialog' : element?.closest('button,[role="button"],input,select,textarea') ? 'control' : 'page';
+    if (isDevin) {
+      const segments = location.pathname.split('/');
+      const page = ['security','review','wiki','customize','automations','settings','sessions'].find(route => segments.includes(route)) || 'workspace';
+      return `${page}:${region}`;
+    }
+    return `${isLinear ? 'linear' : 'global'}:${region}`;
+  }
+  let scan = null;
+  function blocked(element) {
+    return !element || Boolean(element.closest(excluded));
+  }
+  function segment(current, context, valid, apply) {
+    if (!current) return;
+    const core = current.trim();
+    const source = core.replace(/\s+/g, ' ');
+    const local = current.length <= 1500 ? dictionary.get(source) : undefined;
+    if (local === undefined && !engine.eligible(source)) return;
+    const request = epoch;
+    const batch = scan;
+    if (batch) batch.total++;
+    const result = local === undefined ? engine.translate(source, context) : Promise.resolve({ target: local });
+    const settled = result.then(({ target, error }) => {
+      if (!isCurrent(request)) return;
+      if (valid()) {
+        if (error === 'SETTINGS_CHANGED') { cancel(); return; }
+        if (target !== undefined) {
+          const translated = current.replace(core, () => target);
+          if (translated !== current) apply(translated);
+          if (batch) batch.success++;
+          else if (pageStatus.state === 'empty') publish('done');
+        } else if (error) {
+          if (batch) { batch.failed++; if (!batch.code || batch.code === 'OVERFLOW') batch.code = error; }
+          else if (!pageStatus.code) publish(hasTranslations() ? 'partial' : 'error', { code: error });
+        }
+      }
+      if (batch) { batch.settled++; updateProgress(batch); }
+    });
+    if (batch) batch.jobs.push(settled);
+  }
+  function updateText(node) {
+    if (blocked(node.parentElement)) return;
+    const current = node.nodeValue;
+    if (current === textRecords.get(node)?.translated) return;
+    textRecords.delete(node);
+    const context = contextFor(node.parentElement);
+    segment(current, context, () => node.isConnected && node.nodeValue === current &&
+      !blocked(node.parentElement) && contextFor(node.parentElement) === context, translated => {
+      textRecords.set(node, { original: current, translated });
+      node.nodeValue = translated;
+    });
+  }
+  function attributesBlocked(element) {
+    // Placeholder hints can be translated without touching input values.
+    return element.matches('textarea,input')
+      ? Boolean(element.parentElement?.closest(excluded) || element.closest('[translate="no"],.notranslate,[data-readx-ignore],[data-devin-zh-ignore]'))
+      : blocked(element);
+  }
+  function updateAttributes(element) {
+    if (attributesBlocked(element)) return;
+    for (const name of attributes) {
+      const current = element.getAttribute(name);
+      const records = attributeRecords.get(element);
+      if (current === records?.get(name)?.translated) continue;
+      records?.delete(name);
+      const context = contextFor(element);
+      segment(current, context, () => element.isConnected && element.getAttribute(name) === current &&
+        !attributesBlocked(element) && contextFor(element) === context, translated => {
+        if (!attributeRecords.has(element)) attributeRecords.set(element, new Map());
+        attributeRecords.get(element).set(name, { original: current, translated });
+        element.setAttribute(name, translated);
+      });
+    }
+  }
+  function walk(root) {
+    if (!root.isConnected) return;
+    if (root.nodeType === Node.TEXT_NODE) { updateText(root); return; }
+    if (root.nodeType !== Node.ELEMENT_NODE || blocked(root)) {
+      if (root.nodeType === Node.ELEMENT_NODE && root.matches('textarea,input')) updateAttributes(root);
+      return;
+    }
+    updateAttributes(root);
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        if (node.nodeType === Node.ELEMENT_NODE && blocked(node)) {
+          if (node.matches('textarea,input')) updateAttributes(node);
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      }
+    });
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (node.nodeType === Node.TEXT_NODE) updateText(node);
+      else updateAttributes(node);
+    }
+  }
+  function prune() {
+    for (const node of textRecords.keys()) if (!node.isConnected) textRecords.delete(node);
+    for (const node of attributeRecords.keys()) if (!node.isConnected) attributeRecords.delete(node);
+  }
+  function flush() {
+    timer = null;
+    if (!enabled) { pending.clear(); return; }
+    const roots = [...pending];
+    pending.clear();
+    const pendingRoots = new Set(roots);
+    for (const root of roots) {
+      // A pending ancestor already covers this subtree.
+      let ancestor = root.parentNode;
+      while (ancestor && !pendingRoots.has(ancestor)) ancestor = ancestor.parentNode;
+      if (!ancestor) walk(root);
+    }
+    prune();
+  }
+  function schedule(node) {
+    if (blocked(node.nodeType === Node.ELEMENT_NODE ? node : node.parentElement) &&
+        !node.matches?.('textarea,input')) return;
+    pending.add(node);
+    if (!scan && timer === null) timer = setTimeout(flush, 60);
+  }
+  const observer = new MutationObserver(mutations => {
+    if (!enabled) return;
+    for (const mutation of mutations) {
+      if (mutation.type === 'characterData') {
+        const record = textRecords.get(mutation.target);
+        if (!record || mutation.target.nodeValue !== record.translated) schedule(mutation.target);
+      } else if (mutation.type === 'attributes') {
+        const record = attributeRecords.get(mutation.target)?.get(mutation.attributeName);
+        if (!record || mutation.target.getAttribute(mutation.attributeName) !== record.translated) schedule(mutation.target);
+      } else {
+        for (const node of mutation.addedNodes) schedule(node);
+        if (mutation.removedNodes.length) prune();
+      }
+    }
+  });
+  function restore() {
+    observer.disconnect();
+    if (timer !== null) clearTimeout(timer);
+    timer = null;
+    pending.clear();
+    for (const [node, record] of textRecords) {
+      if (node.isConnected && node.nodeValue === record.translated) node.nodeValue = record.original;
+    }
+    for (const [element, records] of attributeRecords) {
+      if (!element.isConnected) continue;
+      for (const [name, record] of records) {
+        if (element.getAttribute(name) === record.translated) element.setAttribute(name, record.original);
+      }
+    }
+    textRecords.clear();
+    attributeRecords.clear();
+  }
+  let activated = false;
+  let runStarted = 0;
+  const route = () => location.pathname + location.search + (/^#!?\//.test(location.hash) ? location.hash : '');
+  let lastRoute = route();
+  // getRandomValues also works on ordinary, non-secure HTTP pages.
+  const newSource = () => Array.from(crypto.getRandomValues(new Uint8Array(18)), byte => byte.toString(16).padStart(2, '0')).join('');
+  let sourceToken = newSource();
+  let pageStatus = { state: 'idle', sequence: 0 };
+  let lastIssue = null;
+  const isCurrent = request => activated && request === epoch && route() === lastRoute;
+  const hasTranslations = () => textRecords.size > 0 || [...attributeRecords.values()].some(records => records.size);
+
+  function publish(state, { code, keepIssue = false } = {}) {
+    if (code || !keepIssue) lastIssue = code || null;
+    pageStatus = { type: 'status:report', sequence: pageStatus.sequence + 1, state, code, keepIssue };
+    chrome.runtime.sendMessage(pageStatus).catch(() => {});
+  }
+
+  let toast, toastView, title, detail, actions, progress, toastTimer;
+  let dismissed = false;
+  function hideToast() {
+    clearTimeout(toastTimer);
+    if (toast) toast.hidden = true;
+  }
+  function makeToast() {
+    toast = document.createElement('div');
+    toast.setAttribute('data-readx-ignore', '');
+    toast.setAttribute('translate', 'no');
+    toast.className = 'notranslate';
+    toast.hidden = true;
+    const root = toast.attachShadow({ mode: 'closed' });
+    const sheet = new CSSStyleSheet();
+    sheet.replaceSync(`
+      :host{all:initial!important;position:fixed!important;right:24px!important;bottom:24px!important;z-index:2147483647!important;width:min(350px,calc(100vw - 48px))!important;pointer-events:none!important}
+      :host([hidden]){display:none!important}
+      @media(max-width:430px){:host{right:16px!important;bottom:16px!important;width:calc(100vw - 32px)!important}}
+      section{box-sizing:border-box;pointer-events:auto;padding:14px 16px;border:1px solid #d9e3d4;border-radius:12px;background:#fafbf9;color:#20242a;box-shadow:0 8px 24px #203f3626;font:13px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif}
+      [data-issue]{border-color:#e4c99e}p{margin:0}.title{font-size:14px;font-weight:650;color:#203f36}[data-issue] .title{color:#774200}.detail{margin-top:4px;color:#53624e}
+      progress{appearance:none;display:block;width:100%;height:4px;margin:10px 0 0;border:0;border-radius:4px;overflow:hidden;background:#e2e6df}progress[hidden]{display:none}progress::-webkit-progress-bar{background:#e2e6df}progress::-webkit-progress-value{background:#2f5d8a}progress:indeterminate{background:linear-gradient(90deg,#e2e6df 0 33%,#2f5d8a 33% 63%,#e2e6df 63%)}
+      .actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:10px}button{font:inherit;border:0;border-radius:7px;padding:5px 9px;cursor:pointer;color:#203f36;background:#eaf0e6}button:first-child:not(:only-child){color:#fff;background:#203f36}button:focus-visible{outline:2px solid #397d62;outline-offset:2px}
+    `);
+    root.adoptedStyleSheets = [sheet];
+    toastView = document.createElement('section');
+    const live = document.createElement('div');
+    live.setAttribute('role', 'status');
+    live.setAttribute('aria-live', 'polite');
+    live.setAttribute('aria-atomic', 'true');
+    title = document.createElement('p'); title.className = 'title';
+    detail = document.createElement('p'); detail.className = 'detail';
+    live.append(title, detail);
+    progress = document.createElement('progress'); progress.setAttribute('aria-label', '首轮翻译段落处理进度');
+    actions = document.createElement('div'); actions.className = 'actions';
+    toastView.append(live, progress, actions);
+    root.append(toastView);
+    (document.body || document.documentElement).append(toast);
+  }
+  function toastButton(label, run) {
+    const button = document.createElement('button');
+    button.type = 'button'; button.textContent = label;
+    button.addEventListener('click', run);
+    actions.append(button);
+  }
+  function dismissToast() { dismissed = true; hideToast(); }
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape' && toast && !toast.hidden && !event.defaultPrevented) dismissToast();
+  });
+  function showToast(heading, description, { working = false, issue = false, duration = 0 } = {}) {
+    if (dismissed) return;
+    if (!toast?.isConnected) makeToast();
+    clearTimeout(toastTimer);
+    toast.hidden = false;
+    toastView.toggleAttribute('data-issue', issue);
+    title.textContent = heading; detail.textContent = description;
+    progress.hidden = !working; progress.removeAttribute('value');
+    progress.setAttribute('aria-label', '首轮翻译段落处理进度');
+    actions.replaceChildren();
+    if (issue) {
+      toastButton('重试', () => start('retry'));
+      toastButton('打开设置', () => {
+        const current = pageStatus.sequence;
+        chrome.runtime.sendMessage({ type: 'settings:open', source: sourceToken }).then(reply => {
+          if (!reply?.ok) throw new Error();
+        }).catch(() => { if (pageStatus.sequence === current) detail.textContent = '未能打开设置。请右键点击 ReadX 图标，再选择「ReadX 设置」。'; });
+      });
+    }
+    toastButton('关闭', dismissToast);
+    if (duration) toastTimer = setTimeout(hideToast, duration);
+  }
+  function updateProgress(batch, force = false) {
+    if (!batch.visible || !toast?.isConnected || toast.hidden || !batch.total) return;
+    const now = performance.now();
+    if (!force && now - batch.updated < 200) return;
+    batch.updated = now;
+    progress.max = batch.total; progress.value = batch.settled;
+    progress.setAttribute('aria-valuetext', `已处理 ${batch.settled} / ${batch.total} 段`);
+    batch.counter.textContent = `已处理 ${batch.settled} / ${batch.total} 段`;
+  }
+  function stop({ original = false, clearCache = false } = {}) {
+    epoch++; enabled = false; scan = null;
+    observer.disconnect(); clearTimeout(timer); timer = null; pending.clear();
+    engine.stop({ clearCache });
+    if (original) restore();
+  }
+  function cancel(clearCache = false) {
+    const show = !dismissed && Boolean(scan?.visible || (pageStatus.state === 'working' && toast && !toast.hidden));
+    stop({ clearCache });
+    if (pageStatus.state !== 'working') return;
+    publish('cancelled', { keepIssue: true });
+    hideToast();
+    if (show) showToast('翻译已取消', '已翻译的内容仍保留；可从工具栏右键菜单重试，或点击图标恢复原文。', { duration: 3000 });
+  }
+  async function start(mode = 'initial') {
+    if (!activated) return;
+    const visible = mode === 'initial' || mode === 'retry';
+    const retry = mode === 'retry';
+    stop({ original: !retry });
+    hideToast(); dismissed = false;
+    const request = epoch;
+    runStarted = Date.now();
+    // Count occurrences in this synchronous scan: one text node or whitelisted attribute per segment.
+    const batch = { visible, total: 0, settled: 0, success: 0, failed: 0, updated: 0, jobs: [] };
+    scan = batch;
+    publish('working', { keepIssue: retry || mode === 'dictionary' });
+    if (visible) {
+      showToast(retry ? '正在重试…' : '正在翻译…', '再次点击工具栏 ReadX 图标，可取消并恢复原文。', { working: true });
+      progress.removeAttribute('aria-valuetext');
+      batch.counter = document.createElement('span');
+      batch.counter.setAttribute('aria-hidden', 'true');
+      actions.prepend(batch.counter);
+    }
+    try {
+      const settings = await chrome.runtime.sendMessage({ type: 'state:read' });
+      if (!isCurrent(request)) return;
+      if (!settings || settings.error) throw new Error();
+      if (!settings.configured && retry) { batch.code = 'NOT_CONFIGURED'; finish(batch, retry); return; }
+      if (!document.body && document.readyState === 'loading') {
+        await new Promise(resolve => document.addEventListener('DOMContentLoaded', resolve, { once: true }));
+      }
+      if (!isCurrent(request)) return;
+      if (document.body) {
+        dictionary = new Map(Object.entries(globalThis.READX_DICTIONARY));
+        for (const [source, target] of Object.entries(settings.customDictionary || {})) {
+          if (typeof target === 'string' && source.trim() && target.trim()) dictionary.set(source.trim().replace(/\s+/g, ' '), target.trim());
+        }
+        enabled = true;
+        engine.start();
+        observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: attributes });
+        walk(document.body);
+        updateProgress(batch, true);
+        await Promise.all(batch.jobs);
+      }
+      if (isCurrent(request)) finish(batch, retry);
+    } catch {
+      if (isCurrent(request)) { batch.code = 'NETWORK_ERROR'; finish(batch, retry); }
+    }
+  }
+  function finish(batch, retry) {
+    scan = null;
+    if (enabled && pending.size && timer === null) timer = setTimeout(flush, 60);
+    if (batch.code) {
+      const partial = batch.success > 0 || hasTranslations();
+      publish(partial ? 'partial' : 'error', { code: batch.code });
+      const heading = partial ? (batch.failed ? `部分翻译未完成 · ${batch.failed} 段待重试` : '部分翻译未完成') : '翻译未完成';
+      if (batch.visible) showToast(heading, globalThis.READX_ERROR_MESSAGE(batch.code), { issue: true });
+    } else {
+      const done = batch.success > 0 || hasTranslations();
+      publish(done ? 'done' : 'empty');
+      const heading = batch.success ? `已翻译 ${batch.success} 段` : retry && done ? '重试完成' : '这个页面没有需要翻译的文字';
+      if (batch.visible) showToast(heading, '再次点击工具栏 ReadX 图标，即可恢复原文。', { duration: done ? 4000 : 3000 });
+    }
+  }
+  function syncRoute() {
+    if (route() === lastRoute) return;
+    lastRoute = route(); sourceToken = newSource();
+    if (activated) start('route');
+  }
+  chrome.runtime.onMessage.addListener((message, _sender, respond) => {
+    if (message?.type === 'page:status') {
+      respond({ current: route() === lastRoute && message.sequence === pageStatus.sequence });
+      return;
+    }
+    if (message?.type === 'page:source') {
+      respond({ valid: route() === lastRoute && message.source === sourceToken });
+      return;
+    }
+    if (message?.type === 'page:toggle') {
+      if (activated) {
+        const working = pageStatus.state === 'working';
+        activated = false; stop({ original: true });
+        hideToast(); dismissed = false;
+        publish(working ? 'cancelled' : 'restored');
+        if (!working) showToast('已恢复原文', '再次点击 ReadX 图标可重新翻译。', { duration: 1500 });
+        respond({ ok: true });
+      } else if (message.canStart) {
+        syncRoute(); activated = true; start(); respond({ ok: true });
+      } else {
+        syncRoute(); respond({ needsKey: true, source: sourceToken });
+      }
+    } else if (message?.type === 'retry') {
+      const valid = activated && route() === lastRoute &&
+        (!message.code || (pageStatus.state !== 'working' && message.code === lastIssue));
+      if (valid) start('retry');
+      respond({ ok: valid });
+    } else if (message?.type === 'page:invalidate') {
+      if (activated && runStarted <= message.before) cancel(Boolean(message.clearCache));
+      else if (message.clearCache) engine.clearMemory();
+      respond({ ok: true });
+    } else if (message?.type === 'state:refresh') {
+      if (activated && (enabled || scan)) { syncRoute(); start('dictionary'); }
+      respond({ ok: true });
+    }
+  });
+  // Avoid applying results to nodes reused by a new SPA route before the next scan.
+  setInterval(syncRoute, 500);
+  window.addEventListener('popstate', syncRoute);
+  window.addEventListener('pagehide', () => {
+    activated = false; stop({ original: true }); hideToast();
+    sourceToken = newSource();
+    pageStatus = { state: 'idle', sequence: pageStatus.sequence + 1 };
+  });
+})();

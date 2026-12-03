@@ -1,0 +1,99 @@
+(() => {
+  'use strict';
+  if (globalThis.READX_ENGINE) return;
+  const cache = new Map();
+  const waiting = new Map();
+  const failed = new Map();
+  let paused = true;
+  let generation = 0;
+  let timer = null;
+  let busy = false;
+  let stoppedBy = null;
+  function keyFor(source, context) { return JSON.stringify(['readx', context, source, 'zh-CN', 'readx-web-2']); }
+  function eligible(text) {
+    return text.length >= 2 && /\p{L}/u.test(text) &&
+      !/^[\p{Script=Han}\p{P}\p{N}\p{Z}\s]+$/u.test(text) && !/https?:\/\/|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|\b(?:sk-|ghp_|github_pat_)[\w-]+|[A-Za-z0-9_-]{35,}/.test(text);
+  }
+  function partsFor(source) {
+    const parts = [];
+    while (source.length > 1500) {
+      const boundary = source.lastIndexOf(' ', 1399);
+      const end = boundary > 700 ? boundary + 1 : 1400;
+      parts.push(source.slice(0, end));
+      source = source.slice(end);
+    }
+    parts.push(source);
+    return parts;
+  }
+  function schedule() { if (timer === null && !busy && !paused) timer = setTimeout(flush, 180); }
+  async function flush() {
+    timer = null;
+    if (busy || paused) return;
+    const group = [];
+    let chars = 0;
+    for (const [key, job] of waiting) {
+      if (group.length >= 12 || chars + job.source.length > 6500) break;
+      group.push({ key, ...job }); chars += job.source.length;
+    }
+    if (!group.length) return;
+    busy = true;
+    const epoch = generation;
+    let reply;
+    try {
+      reply = await chrome.runtime.sendMessage({ type: 'translate', items: group.map(({ source, context }) => ({ source, context })) });
+    } catch { /* Report a sanitized connection error below. */ }
+    if (epoch !== generation) return;
+    busy = false;
+    for (let i = 0; i < group.length; i++) {
+      const job = group[i];
+      const row = reply?.items?.[i];
+      if (row?.target && row.source === job.source && row.context === job.context) {
+        cache.set(job.key, row.target); job.resolve({ target: row.target });
+      } else {
+        const error = row?.error || reply?.error || 'NETWORK_ERROR';
+        stoppedBy ||= error;
+        failed.set(job.key, error); job.resolve({ error });
+      }
+      waiting.delete(job.key);
+    }
+    if (stoppedBy) {
+      for (const [key, job] of waiting) { failed.set(key, stoppedBy); job.resolve({ error: stoppedBy }); }
+      waiting.clear();
+    } else if (waiting.size) schedule();
+  }
+  function enqueue(source, context) {
+    if (paused || !eligible(source)) return Promise.resolve({});
+    const key = keyFor(source, context);
+    if (cache.has(key)) return Promise.resolve({ target: cache.get(key) });
+    if (failed.has(key) || stoppedBy) return Promise.resolve({ error: failed.get(key) || stoppedBy });
+    if (waiting.has(key)) return waiting.get(key).promise;
+    if (waiting.size >= 600) return Promise.resolve({ error: 'OVERFLOW' });
+    let resolve;
+    const promise = new Promise(done => { resolve = done; });
+    waiting.set(key, { source, context, promise, resolve }); schedule(); return promise;
+  }
+  globalThis.READX_ENGINE = {
+    eligible(source) { return partsFor(source).some(part => eligible(part.trim())); },
+    start() { paused = false; },
+    clearMemory() { cache.clear(); },
+    stop({ clearCache = false } = {}) {
+      paused = true; generation++; busy = false; failed.clear(); stoppedBy = null;
+      if (clearCache) cache.clear();
+      clearTimeout(timer); timer = null;
+      for (const job of waiting.values()) job.resolve({});
+      waiting.clear();
+    },
+    async translate(source, context) {
+      if (source.length <= 1500) return enqueue(source, context);
+      // A DOM segment is committed only if every eligible chunk has settled successfully.
+      const results = await Promise.all(partsFor(source).map(async part => {
+        const core = part.trim();
+        const { target, error } = await enqueue(core, context);
+        return { text: target ? part.replace(core, () => target) : part, error, translated: Boolean(target) };
+      }));
+      const error = results.find(result => result.error)?.error;
+      if (error) return { error };
+      return results.some(result => result.translated) ? { target: results.map(result => result.text).join('') } : {};
+    }
+  };
+})();
