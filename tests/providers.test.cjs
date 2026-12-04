@@ -199,3 +199,18 @@ test('different models use separate caches and switching back restores the right
   assert.equal(app.requests.length, 2);
   assert.equal((await app.send({ type: 'config:read' })).count, 2);
 });
+
+test('custom endpoints preserve trailing slashes in saved settings and outgoing requests', async () => {
+  const app = worker({}, ['https://gateway.example.com/*']);
+  for (const [provider, path] of [
+    ['custom-chat', 'chat/completions/'],
+    ['custom-messages', 'messages/']
+  ]) {
+    const endpoint = `https://gateway.example.com/v1/${path}`;
+    await app.save({ provider, endpoint, model: 'translator', apiKey: 'test-key' });
+    const read = await app.send({ type: 'config:read' });
+    assert.equal(read.profiles[provider].endpoint, endpoint);
+    assert.equal((await app.translate()).items[0].target, '示例');
+    assert.equal(app.requests.at(-1).url, endpoint);
+  }
+});

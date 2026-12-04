@@ -34,7 +34,6 @@ globalThis.READX_PROVIDERS = (() => {
       const suffix = preset.format === 'messages' ? '/messages' : '/chat/completions';
       const path = url.pathname.replace(/\/+$/, '');
       if (!path.endsWith(suffix)) throw new Error();
-      url.pathname = path;
       return url.href;
     } catch {
       throw new Error('INVALID_ENDPOINT');
