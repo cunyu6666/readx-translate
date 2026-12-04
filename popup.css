@@ -5,4 +5,8 @@ body{max-height:580px;overflow-y:auto}.field{display:block;font-size:11px;color:
 #translation-notice{margin-top:14px;padding:12px;border:1px solid #d9e3d4;border-radius:9px;background:#f0f5ed}#translation-notice strong{font-size:12px}#translation-notice p{font-size:12px;line-height:1.7;margin-top:5px;color:#586553}
 body{width:min(100%,520px);max-height:none;margin:32px auto;padding:24px}header{margin-bottom:20px}.note{margin-top:0}
 .validation,.feedback[data-tone="error"]{color:#774200}.feedback[data-tone="saved"]{color:#203f36}.feedback:empty,#retry-hint:empty{display:none}
+select.text-input{font-family:inherit;background:#fff;color:#20242a}
+select:focus-visible{outline:2px solid #397d62;outline-offset:3px}
+select:disabled{opacity:.5}
+#active-provider,#endpoint-hint{margin-top:5px}
 #return-entry{margin:8px 0 14px}#return-page{margin-top:0}#translation-notice{margin:0 0 16px;background:#fff9ef;border-color:#e4c99e}#translation-notice strong{color:#774200}#translation-notice .button-row{margin:0;flex-wrap:wrap}#translation-notice button{width:auto;flex:1 0 auto}
