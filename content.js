@@ -15,6 +15,7 @@
   let timer = null;
   let epoch = 0;
   const engine = globalThis.READX_ENGINE;
+  let translationRevision;
 
   function contextFor(element) {
     const nav = element?.closest('nav,aside,[role="navigation"],[aria-label="Session navigation"]');
@@ -313,6 +314,8 @@
       }
       if (!isCurrent(request)) return;
       if (document.body) {
+        if (retry && translationRevision !== settings.revision) restore();
+        translationRevision = settings.revision;
         dictionary = new Map(Object.entries(globalThis.READX_DICTIONARY));
         for (const [source, target] of Object.entries(settings.customDictionary || {})) {
           if (typeof target === 'string' && source.trim() && target.trim()) dictionary.set(source.trim().replace(/\s+/g, ' '), target.trim());
