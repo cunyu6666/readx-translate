@@ -318,7 +318,7 @@
           if (typeof target === 'string' && source.trim() && target.trim()) dictionary.set(source.trim().replace(/\s+/g, ' '), target.trim());
         }
         enabled = true;
-        engine.start();
+        engine.start(settings.revision);
         observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: attributes });
         walk(document.body);
         updateProgress(batch, true);

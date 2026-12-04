@@ -9,14 +9,15 @@ globalThis.READX_DICTIONARY = Object.freeze({
 });
 
 globalThis.READX_ERROR_TEXT = Object.freeze({
-  NOT_CONFIGURED: '请先在设置中填写并保存 MiniMax API Key。',
+  NOT_CONFIGURED: '请先在设置中保存所选供应商的 API Key。',
   AUTH_OR_NETWORK_BLOCKED: '接口拒绝访问，请检查密钥、账户权限或公司网络策略。',
   NETWORK_ERROR: '无法连接翻译接口，请检查网络后重试。',
   RATE_LIMIT: '翻译请求太频繁，请稍后重试。',
   TIMEOUT: '翻译请求超时，请稍后重试。',
   INVALID_RESPONSE: '模型返回的内容未通过校验，请重试。',
   TRUNCATED: '模型输出被截断，请重试。',
-  INVALID_ENDPOINT: '接口地址不正确。',
+  INVALID_ENDPOINT: '请输入所选协议的完整 HTTPS 请求地址。',
+  API_PERMISSION_REQUIRED: '请在设置中保存配置，并允许 ReadX 访问该接口域名。',
   CACHE_WRITE_FAILED: '未能保存译文缓存，请重试。',
   SETTINGS_CHANGED: '模型配置已更改，请重试。',
   OVERFLOW: '待翻译内容较多，部分文字未入队。重试可继续翻译剩余内容。'

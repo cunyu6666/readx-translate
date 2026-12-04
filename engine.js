@@ -6,6 +6,7 @@
   const failed = new Map();
   let paused = true;
   let generation = 0;
+  let revision;
   let timer = null;
   let busy = false;
   let stoppedBy = null;
@@ -40,7 +41,8 @@
     const epoch = generation;
     let reply;
     try {
-      reply = await chrome.runtime.sendMessage({ type: 'translate', items: group.map(({ source, context }) => ({ source, context })) });
+      reply = await chrome.runtime.sendMessage({ type: 'translate', revision,
+        items: group.map(({ source, context }) => ({ source, context })) });
     } catch { /* Report a sanitized connection error below. */ }
     if (epoch !== generation) return;
     busy = false;
@@ -74,7 +76,11 @@
   }
   globalThis.READX_ENGINE = {
     eligible(source) { return partsFor(source).some(part => eligible(part.trim())); },
-    start() { paused = false; },
+    start(nextRevision) {
+      if (revision !== nextRevision) cache.clear();
+      revision = nextRevision;
+      paused = false;
+    },
     clearMemory() { cache.clear(); },
     stop({ clearCache = false } = {}) {
       paused = true; generation++; busy = false; failed.clear(); stoppedBy = null;
