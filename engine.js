@@ -1,6 +1,7 @@
 (() => {
   'use strict';
   if (globalThis.READX_ENGINE) return;
+  const MAX_BATCH_ITEMS = 24;
   const cache = new Map();
   const waiting = new Map();
   const failed = new Map();
@@ -31,10 +32,9 @@
     timer = null;
     if (busy || paused) return;
     const group = [];
-    let chars = 0;
     for (const [key, job] of waiting) {
-      if (group.length >= 12 || chars + job.source.length > 6500) break;
-      group.push({ key, ...job }); chars += job.source.length;
+      if (group.length >= MAX_BATCH_ITEMS) break;
+      group.push({ key, ...job });
     }
     if (!group.length) return;
     busy = true;

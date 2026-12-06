@@ -173,7 +173,7 @@ test('invalid rows stay untranslated while valid rows and later batches are cach
   const engine = ctx.READX_ENGINE;
   engine.start((await app.state()).revision);
   const sources = ['Valid row', 'Found 12 results', 'Hello {name}', 'Missing row', 'Duplicate row',
-    ...Array.from('abcdefgh', letter => `Another row ${letter}`)];
+    ...Array.from('abcdefghijklmnopqrst', letter => `Another row ${letter}`)];
   const pending = sources.map(source => engine.translate(source, item.context));
   while (timers.length) await timers.shift()();
   const results = structuredClone(await Promise.all(pending));
@@ -238,7 +238,9 @@ test('shifted response IDs trigger batch recovery instead of caching mismatched 
 
 test('unreadable responses stop after one split without submitting the backlog', async () => {
   const app = worker({ modelConfig: { apiKey: 'test-key' } });
-  const items = Array.from('abcdefghijklm', letter => ({ ...item, source: `Row ${letter}` }));
+  const items = Array.from('abcdefghijklm', letter => ({
+    ...item, source: `Row ${letter}: ${'Example text. '.repeat(60)}`
+  }));
   app.setResponse(() => messagesResponse([{ id: 'unmatched', text: '译文' }]));
   const { revision } = await app.state();
   const result = await app.send({ type: 'translate', items, revision }, tab);
@@ -253,6 +255,51 @@ test('unreadable responses stop after one split without submitting the backlog',
   const check = await app.send({ type: 'model:check', provider: 'minimax', model: 'MiniMax-M3',
     endpoint: 'https://api.minimax.cn/anthropic/v1/messages' });
   assert.deepEqual(check, { ok: false, error: 'INVALID_RESPONSE' });
+});
+
+test('model batches use an estimated output budget instead of an input character limit', async () => {
+  const app = worker({ modelConfig: { apiKey: 'test-key' } });
+  const { revision } = await app.state();
+  const translate = source => app.send({
+    type: 'translate', revision,
+    items: Array.from('abcdefghijklmnopqrst', letter => ({ ...item, source: `${letter}: ${source}` }))
+  }, tab);
+  const english = await translate('English sentence. '.repeat(70));
+  assert.ok(english.items.every(row => row.target === '示例'));
+  const requestItems = ({ body }) => JSON.parse(body.messages[0].content).items;
+  const englishBatches = app.requests.map(requestItems);
+  assert.equal(englishBatches.flat().length, 20);
+  assert.ok(englishBatches[0].reduce((sum, { source }) => sum + source.length, 0) > 6500);
+
+  // Similar character counts can have different estimated output costs.
+  const japanese = await translate('これはテスト用の文章です。'.repeat(90));
+  assert.ok(japanese.items.every(row => row.target === '示例'));
+  const japaneseBatches = app.requests.slice(englishBatches.length).map(requestItems);
+  assert.ok(japaneseBatches[0].length < englishBatches[0].length);
+});
+
+test('short labels share a larger batch and truncation shrinks later requests', async () => {
+  const app = worker({ modelConfig: { apiKey: 'test-key' } });
+  const sizes = [];
+  app.setResponse(({ body }) => {
+    const { items } = JSON.parse(body.messages[0].content);
+    sizes.push(items.length);
+    if (items.length > 12) return { stop_reason: 'max_tokens' };
+    return messagesResponse(items.map(({ id }) => ({ id, text: '标签' })));
+  });
+  const { revision } = await app.state();
+  for (const prefix of ['Title', 'Label']) {
+    const items = Array.from('abcdefghijklmnopqrstuvwx', letter => ({ ...item, source: `${prefix} ${letter}` }));
+    const result = await app.send({ type: 'translate', items, revision }, tab);
+    assert.ok(result.items.every(row => row.target === '标签'));
+  }
+  assert.deepEqual(sizes, [24, 12, 12, 12, 12]);
+
+  await app.save({ provider: 'minimax', model: 'another-model', apiKey: 'test-key' });
+  const current = await app.state();
+  const items = Array.from('abcdefghijklmnopqrstuvwx', letter => ({ ...item, source: `Other ${letter}` }));
+  await app.send({ type: 'translate', items, revision: current.revision }, tab);
+  assert.deepEqual(sizes.slice(-3), [24, 12, 12]);
 });
 
 test('switching providers aborts an active batch and leaves the new batch intact', async () => {

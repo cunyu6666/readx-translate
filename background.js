@@ -5,6 +5,9 @@ const CACHE_KEY = 'translationCacheV2';
 const LEGACY_CONFIG_KEY = 'modelConfig';
 const CONFIG_KEY = 'providerSettings';
 const TERMS_VERSION = 'readx-web-2';
+const MAX_BATCH_ITEMS = 24;
+const DEFAULT_BATCH_TOKEN_BUDGET = Math.floor(providers.outputTokenLimit * 0.75);
+let batchTokenBudget = DEFAULT_BATCH_TOKEN_BUDGET;
 let cache = new Map();
 let pipeline = Promise.resolve();
 let persistChain = Promise.resolve();
@@ -28,6 +31,11 @@ function contextOK(value) { return typeof value === 'string' && /^(global|linear
 function eligible(text) {
   return typeof text === 'string' && text.length >= 2 && text.length <= 1500 && /\p{L}/u.test(text) &&
     !/^[\p{Script=Han}\p{P}\p{N}\p{Z}\s]+$/u.test(text) && !/https?:\/\/|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|\b(?:sk-|ghp_|github_pat_)[\w-]+|[A-Za-z0-9_-]{35,}/.test(text);
+}
+function estimateOutputTokens(source) {
+  // Leave room for each JSON row and use a higher estimate for non-ASCII text.
+  const nonAscii = source.match(/[^\x00-\x7f]/g)?.length ?? 0;
+  return 32 + Math.ceil((source.length - nonAscii) / 3) + nonAscii;
 }
 function persist() {
   let chars = 0;
@@ -154,7 +162,16 @@ async function translateBatch(items, cfg, version) {
   const calls = [first];
   if (first.error && items.length > 1) {
     // Split once. Stop the backlog if the model cannot produce a usable response for either half.
-    const middle = Math.ceil(items.length / 2);
+    const costs = items.map(item => estimateOutputTokens(item.source));
+    const half = costs.reduce((sum, cost) => sum + cost, 0) / 2;
+    let middle = 1;
+    let left = costs[0];
+    while (middle < costs.length - 1 && left + costs[middle] / 2 <= half) {
+      left += costs[middle++];
+    }
+    if (first.error === 'TRUNCATED' && version === settingsEpoch) {
+      batchTokenBudget = Math.min(batchTokenBudget, Math.ceil(half));
+    }
     calls.push(await invoke(items.slice(0, middle), options, version));
     calls.push(await invoke(items.slice(middle), options, version));
   }
@@ -185,7 +202,7 @@ async function translateBatch(items, cfg, version) {
 }
 async function getTranslations(requestItems, cfg, version) {
   const jobs = requestItems.map(item => {
-    if (!eligible(item.source) || !contextOK(item.context)) return Promise.resolve({ source: item.source, context: item.context, target: null });
+    if (!eligible(item.source)) return Promise.resolve({ source: item.source, context: item.context, target: null });
     const key = keyFor(item.source, item.context, cfg);
     if (cache.has(key)) return Promise.resolve({ ...item, target: cache.get(key) });
     const queueKey = `${version}:${key}`;
@@ -206,10 +223,13 @@ function queueDrain() {
   pipeline = pipeline.catch(() => {}).then(async () => {
     while (pending.size) {
       const group = [];
-      let size = 0;
+      let tokens = 0;
       for (const [key, job] of pending) {
-        if (group.length >= 12 || size + job.item.source.length > 6500 || (group.length && job.version !== group[0].version)) break;
-        group.push({ key, ...job }); size += job.item.source.length;
+        const cost = estimateOutputTokens(job.item.source);
+        if (group.length && (group.length >= MAX_BATCH_ITEMS ||
+            tokens + cost > batchTokenBudget || job.version !== group[0].version)) break;
+        group.push({ key, ...job });
+        tokens += cost;
       }
       const version = group[0].version;
       try {
@@ -234,6 +254,7 @@ function queueDrain() {
 const activeControllers = new Set();
 function invalidateWork() {
   settingsEpoch++;
+  batchTokenBudget = DEFAULT_BATCH_TOKEN_BUDGET;
   for (const controller of activeControllers) controller.abort();
 }
 async function broadcast(message) {
@@ -343,13 +364,17 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     }
     if (message.type === 'translate') {
       await configWrites;
-      if (!Array.isArray(message.items) || message.items.length > 24 || JSON.stringify(message.items).length > 16000) throw new Error('INVALID_RESPONSE');
+      const { items } = message;
+      if (!Array.isArray(items) || items.length > MAX_BATCH_ITEMS || items.some(item =>
+        typeof item?.source !== 'string' || item.source.length > 1500 || !contextOK(item.context))) {
+        throw new Error('INVALID_RESPONSE');
+      }
       const version = settingsEpoch;
       const cfg = await config();
       if (tabState.generation !== generation || version !== settingsEpoch || cfg.revision !== message.revision) {
         return { ok: false, error: 'SETTINGS_CHANGED' };
       }
-      return { items: await getTranslations(message.items, cfg, version) };
+      return { items: await getTranslations(items, cfg, version) };
     }
   }).then(respond).catch(error => respond({ ok: false, error: publicError(error) }));
   return true;
