@@ -302,6 +302,24 @@ test('short labels share a larger batch and truncation shrinks later requests', 
   assert.deepEqual(sizes.slice(-3), [24, 12, 12]);
 });
 
+test('larger batches include all matching custom glossary entries', async () => {
+  const items = [];
+  const matchedTerms = {};
+  for (const letter of 'abcdefghijklmnopqrstuv') {
+    const terms = [`ReadX ${letter} alpha`, `ReadX ${letter} beta`];
+    for (const term of terms) matchedTerms[term] = `术语 ${term}`;
+    items.push({ ...item, source: `Compare ${terms.join(' and ')}` });
+  }
+  const app = worker({ modelConfig: { apiKey: 'test-key' },
+    customDictionary: { ...matchedTerms, Unused: '无关词条' } });
+  const { revision } = await app.state();
+  const result = await app.send({ type: 'translate', items, revision }, tab);
+  assert.ok(result.items.every(row => row.target === '示例'));
+  assert.equal(app.requests.length, 1);
+  const { glossary } = JSON.parse(app.requests[0].body.messages[0].content);
+  assert.deepEqual(glossary, matchedTerms);
+});
+
 test('switching providers aborts an active batch and leaves the new batch intact', async () => {
   const app = worker({ modelConfig: { apiKey: 'minimax-key' } }, ['https://api.openai.com/*']);
   const started = Promise.withResolvers();

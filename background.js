@@ -117,7 +117,12 @@ async function invoke(items, cfg, version = settingsEpoch) {
   if (!cfg.apiKey) throw new Error('NOT_CONFIGURED');
   const endpoint = providers.resolveEndpoint(cfg.provider, cfg.endpoint);
   if (!await chrome.permissions.contains(providers.permission(endpoint))) throw new Error('API_PERMISSION_REQUIRED');
-  const terms = Object.fromEntries(Object.entries({ ...globalThis.READX_DICTIONARY, ...cfg.customDictionary }).filter(([term]) => items.some(item => item.source.toLowerCase().includes(term.toLowerCase()))).slice(0, 40));
+  const sources = items.map(item => item.source.toLowerCase());
+  const terms = Object.fromEntries(Object.entries({ ...globalThis.READX_DICTIONARY, ...cfg.customDictionary })
+    .filter(([term]) => {
+      const match = term.toLowerCase();
+      return sources.some(source => source.includes(match));
+    }));
   const request = providers.request(cfg, prompt, JSON.stringify({ glossary: terms, items }));
   for (let attempt = 0; attempt < 2; attempt++) {
     if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
