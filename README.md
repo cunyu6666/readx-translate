@@ -39,6 +39,8 @@ Upgrading preserves the existing MiniMax configuration and glossary. Changing pr
 
 The provider presets and protocol separation are inspired by [CC Switch](https://github.com/farion1231/cc-switch).
 
+ReadX Settings uses the Latin subset of [Source Serif 4](https://github.com/adobe-fonts/source-serif) for headings, licensed under the SIL Open Font License 1.1 in `fonts/OFL.txt`.
+
 ## Translation data
 
 ReadX uses Chrome’s temporary access to the active tab when you click its icon. For model requests, it sends selected page text, a category such as navigation or body text, and relevant glossary entries to the active provider. These requests can use your provider’s quota. Full HTML, page URLs, cookies, and input values are excluded from the translation payload. Chrome requests optional host access for the selected API domain when you save a configuration.
