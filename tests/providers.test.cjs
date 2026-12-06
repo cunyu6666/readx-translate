@@ -46,9 +46,12 @@ function worker(store = {}, grants = []) {
     return anthropic ? { content: [{ type: 'text', text: content }], usage: { input_tokens: 3, output_tokens: 2 } }
       : { choices: [{ message: { content }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2 } };
   };
+  let rejectRequest;
   ctx.fetch = async (url, init) => {
     const request = { ...init, url, body: JSON.parse(init.body) };
     requests.push(request);
+    const rejection = rejectRequest?.(request);
+    if (rejection) return { ok: false, status: rejection.status, json: async () => rejection.body };
     const json = await respondToFetch(request);
     return { ok: true, json: async () => json };
   };
@@ -61,6 +64,7 @@ function worker(store = {}, grants = []) {
   const state = () => send({ type: 'state:read' }, tab);
   return {
     permissions, send, state, requests, setResponse: respond => { respondToFetch = respond; },
+    setHTTPError: reject => { rejectRequest = reject; },
     save: config => send({ type: 'config:save', ...config }),
     async translate(revision) {
       return send({ type: 'translate', items: [item], revision: revision ?? (await state()).revision }, tab);
@@ -87,7 +91,7 @@ test('existing MiniMax credentials and default-model cache survive upgrading and
   assert.equal((await app.translate()).items[0].target, '示例');
   assert.equal(app.requests[0].url, 'https://api.openai.com/v1/chat/completions');
   assert.equal(app.requests[0].headers.Authorization, 'Bearer openai-key');
-  assert.equal(app.requests[0].body.max_completion_tokens, 4096);
+  assert.equal(app.requests[0].body.max_completion_tokens, 8192);
   assert.deepEqual(storage.modelUsage, { calls: 1, input: 3, output: 2 });
   assert.equal(storage.modelConfig, null);
   assert.deepEqual(await app.save({ provider: 'minimax', model: 'MiniMax-M3' }), { ok: true });
@@ -238,13 +242,14 @@ test('shifted response IDs trigger batch recovery instead of caching mismatched 
 
 test('unreadable responses stop after one split without submitting the backlog', async () => {
   const app = worker({ modelConfig: { apiKey: 'test-key' } });
-  const items = Array.from('abcdefghijklm', letter => ({
+  const items = Array.from('abcdefghijklmnopqrstuvwx', letter => ({
     ...item, source: `Row ${letter}: ${'Example text. '.repeat(60)}`
   }));
   app.setResponse(() => messagesResponse([{ id: 'unmatched', text: '译文' }]));
   const { revision } = await app.state();
   const result = await app.send({ type: 'translate', items, revision }, tab);
   assert.equal(app.requests.length, 3);
+  assert.ok(JSON.parse(app.requests[0].body.messages[0].content).items.length < items.length);
   assert.deepEqual(result.items, items.map(row => ({ ...row, target: null, error: 'INVALID_RESPONSE' })));
   assert.equal((await app.send({ type: 'config:read' })).count, 0);
 
@@ -320,6 +325,42 @@ test('larger batches include all matching custom glossary entries', async () => 
   assert.deepEqual(glossary, matchedTerms);
 });
 
+test('a provider rejecting the higher output limit falls back for the active model', async () => {
+  const app = worker({}, ['https://api.openai.com/*']);
+  await app.save({ provider: 'openai', model: 'limited-model', apiKey: 'test-key' });
+  app.setHTTPError(({ body }) => {
+    if (body.model === 'limited-model' && body.max_completion_tokens > 4096) {
+      return { status: 400, body: {
+        error: { param: 'max_completion_tokens', message: 'Expected a value less than or equal to 4096.' }
+      } };
+    }
+  });
+  assert.equal((await app.translate()).items[0].target, '示例');
+  assert.deepEqual(app.requests.map(({ body }) => body.max_completion_tokens), [8192, 4096]);
+  assert.deepEqual(app.requests[0].body.messages, app.requests[1].body.messages);
+
+  const { revision } = await app.state();
+  const items = Array.from('abcdefghijklmnopqrst', letter => ({
+    ...item, source: `Row ${letter} ${'English sentence. '.repeat(70)}`
+  }));
+  const result = await app.send({ type: 'translate', items, revision }, tab);
+  assert.ok(result.items.every(row => row.target === '示例'));
+  const later = app.requests.slice(2);
+  assert.ok(later.every(({ body }) => body.max_completion_tokens === 4096));
+  assert.ok(JSON.parse(later[0].body.messages.at(-1).content).items.length < 8);
+
+  await app.save({ provider: 'openai', model: 'wide-model' });
+  assert.equal((await app.translate()).items[0].target, '示例');
+  assert.equal(app.requests.at(-1).body.max_completion_tokens, 8192);
+});
+
+test('unrelated bad requests do not lower the output limit or retry', async () => {
+  const app = worker({ modelConfig: { apiKey: 'test-key' } });
+  app.setHTTPError(() => ({ status: 400, body: { error: { message: 'Unknown model.' } } }));
+  assert.equal((await app.translate()).items[0].error, 'HTTP_400');
+  assert.deepEqual(app.requests.map(({ body }) => body.max_tokens), [8192]);
+});
+
 test('switching providers aborts an active batch and leaves the new batch intact', async () => {
   const app = worker({ modelConfig: { apiKey: 'minimax-key' } }, ['https://api.openai.com/*']);
   const started = Promise.withResolvers();
@@ -353,6 +394,7 @@ test('each built-in preset translates through its declared protocol and options'
     assert.equal(request.body.model, preset.model);
     assert.equal(request.body.stream, false);
     assert.equal(Boolean(request.body.system), preset.format === 'messages');
+    assert.equal(request.body[preset.tokenLimit || 'max_tokens'], 8192);
     for (const [key, value] of Object.entries(preset.options || {})) {
       assert.equal(JSON.stringify(request.body[key]), JSON.stringify(value));
     }

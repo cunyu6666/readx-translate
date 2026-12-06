@@ -3,7 +3,7 @@
 // Presets are independent of the wire format, as in CC Switch.
 globalThis.READX_PROVIDERS = (() => {
   const defaultId = 'minimax';
-  const outputTokenLimit = 4096;
+  const outputTokenLimit = 8192;
   const presets = Object.freeze({
     minimax: { label: 'MiniMax (China)', format: 'messages', auth: 'bearer',
       endpoint: 'https://api.minimax.cn/anthropic/v1/messages', model: 'MiniMax-M3' },
@@ -45,11 +45,11 @@ globalThis.READX_PROVIDERS = (() => {
     return { origins: [`https://${new URL(endpoint).hostname}/*`] };
   }
 
-  function request(cfg, system, input) {
+  function request(cfg, system, input, maxTokens = outputTokenLimit) {
     const preset = presets[cfg.provider];
     const headers = { 'Content-Type': 'application/json' };
     const messages = [{ role: 'user', content: input }];
-    const body = { model: cfg.model, stream: false, max_tokens: outputTokenLimit };
+    const body = { model: cfg.model, stream: false, max_tokens: maxTokens };
     if (preset.format === 'messages') {
       headers['anthropic-version'] = '2023-06-01';
       if (preset.auth === 'bearer') headers.Authorization = `Bearer ${cfg.apiKey}`;

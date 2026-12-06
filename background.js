@@ -6,8 +6,10 @@ const LEGACY_CONFIG_KEY = 'modelConfig';
 const CONFIG_KEY = 'providerSettings';
 const TERMS_VERSION = 'readx-web-2';
 const MAX_BATCH_ITEMS = 24;
-const DEFAULT_BATCH_TOKEN_BUDGET = Math.floor(providers.outputTokenLimit * 0.75);
-let batchTokenBudget = DEFAULT_BATCH_TOKEN_BUDGET;
+const COMPATIBLE_OUTPUT_LIMIT = 4096;
+const batchBudgetFor = limit => Math.floor(limit * 0.75);
+let outputTokenLimit = providers.outputTokenLimit;
+let batchTokenBudget = batchBudgetFor(outputTokenLimit);
 let cache = new Map();
 let pipeline = Promise.resolve();
 let persistChain = Promise.resolve();
@@ -113,6 +115,15 @@ function parseResult(body, items) {
   });
   return { results };
 }
+async function rejectsOutputLimit(response) {
+  if (response.status !== 400 && response.status !== 422) return false;
+  const body = await response.json().catch(() => null);
+  const error = body?.error;
+  const message = error?.message || (typeof error === 'string' ? error : body?.message) || '';
+  const outputField = /\b(?:max[_ -]?(?:(?:completion|output)[_ -]?)?tokens|output tokens)\b/i;
+  const limitMessage = /\b(?:at most|less than|too high|too large|maximum|limit|range|exceeds?|exceeded)\b|>/i;
+  return outputField.test(`${error?.param || ''} ${message}`) && limitMessage.test(message);
+}
 async function invoke(items, cfg, version = settingsEpoch) {
   if (!cfg.apiKey) throw new Error('NOT_CONFIGURED');
   const endpoint = providers.resolveEndpoint(cfg.provider, cfg.endpoint);
@@ -123,19 +134,28 @@ async function invoke(items, cfg, version = settingsEpoch) {
       const match = term.toLowerCase();
       return sources.some(source => source.includes(match));
     }));
-  const request = providers.request(cfg, prompt, JSON.stringify({ glossary: terms, items }));
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const input = JSON.stringify({ glossary: terms, items });
+  let canRetry = true;
+  while (true) {
     if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
+    const maxTokens = outputTokenLimit;
     const controller = new AbortController();
     activeControllers.add(controller);
     try {
       const response = await fetch(endpoint, {
         method: 'POST', redirect: 'error', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]),
-        ...request
+        ...providers.request(cfg, prompt, input, maxTokens)
       });
       if (!response.ok) {
+        if (maxTokens > COMPATIBLE_OUTPUT_LIMIT && await rejectsOutputLimit(response)) {
+          if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
+          outputTokenLimit = COMPATIBLE_OUTPUT_LIMIT;
+          batchTokenBudget = Math.min(batchTokenBudget, batchBudgetFor(outputTokenLimit));
+          continue;
+        }
         const error = new Error(response.status === 401 || response.status === 403 ? 'AUTH_OR_NETWORK_BLOCKED' : response.status === 429 ? 'RATE_LIMIT' : `HTTP_${response.status}`);
-        if (attempt === 0 && (response.status === 429 || response.status >= 500)) {
+        if (canRetry && (response.status === 429 || response.status >= 500)) {
+          canRetry = false;
           await new Promise(resolve => setTimeout(resolve, 1000)); continue;
         }
         throw error;
@@ -148,7 +168,10 @@ async function invoke(items, cfg, version = settingsEpoch) {
       return { ...parsed, results: parsed.results ?? items.map(() => null),
         usage: { input_tokens: Number(usage.input_tokens) || 0, output_tokens: Number(usage.output_tokens) || 0 } };
     } catch (error) {
-      if (attempt === 0 && error instanceof TypeError) { await new Promise(resolve => setTimeout(resolve, 1000)); continue; }
+      if (canRetry && error instanceof TypeError) {
+        canRetry = false;
+        await new Promise(resolve => setTimeout(resolve, 1000)); continue;
+      }
       throw error;
     } finally { activeControllers.delete(controller); }
   }
@@ -259,7 +282,8 @@ function queueDrain() {
 const activeControllers = new Set();
 function invalidateWork() {
   settingsEpoch++;
-  batchTokenBudget = DEFAULT_BATCH_TOKEN_BUDGET;
+  outputTokenLimit = providers.outputTokenLimit;
+  batchTokenBudget = batchBudgetFor(outputTokenLimit);
   for (const controller of activeControllers) controller.abort();
 }
 async function broadcast(message) {
