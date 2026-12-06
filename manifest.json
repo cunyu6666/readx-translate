@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "ReadX",
-  "version": "2.0.0",
+  "version": "2.1.0",
   "description": "点击一次，将当前网页翻译为简体中文；再次点击恢复原文。",
   "permissions": [
     "storage", "unlimitedStorage", "activeTab", "scripting", "contextMenus"
@@ -16,5 +16,8 @@
   },
   "host_permissions": [
     "https://api.minimax.cn/*"
+  ],
+  "optional_host_permissions": [
+    "https://*/*"
   ]
 }
