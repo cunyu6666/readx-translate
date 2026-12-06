@@ -61,6 +61,7 @@
               if (batch.diagnostics.size > 8) batch.diagnostics.delete(batch.diagnostics.keys().next().value);
             }
             if (!batch.code || batch.code === 'OVERFLOW' ||
+                (error === 'TIMEOUT' && ['BATCH_TIMEOUT', 'TIMEOUT_DEFERRED'].includes(batch.code)) ||
                 (batch.code === 'INVALID_TRANSLATION' && error !== 'OVERFLOW')) batch.code = error;
           } else if (!pageStatus.code) {
             showFailure({ code: error, failed: 1, errors: { [error]: 1 },
@@ -375,13 +376,16 @@
     publish(partial ? 'partial' : 'error', { code: batch.code });
     const heading = partial ? '部分翻译未完成' : '翻译未完成';
     const count = batch.failed ? ` · ${batch.failed} 段待重试` : '';
+    const unsent = batch.errors.TIMEOUT_DEFERRED;
+    const description = globalThis.READX_ERROR_MESSAGE(batch.code) +
+      (unsent && batch.code !== 'TIMEOUT_DEFERRED' ? `另有 ${unsent} 段尚未发送。` : '');
     const version = chrome.runtime.getManifest().version;
     const report = JSON.stringify({
       version, status: partial ? 'partial' : 'error', error: batch.code,
       segments: { scanned: batch.total, translated: batch.success, failed: batch.failed },
       errors: batch.errors, batches: [...batch.diagnostics.values()].map(({ provider, model, attempts }) => ({ provider, model, attempts }))
     }, null, 2);
-    showToast(heading + count, globalThis.READX_ERROR_MESSAGE(batch.code), { report: `ReadX 诊断\n${report}` });
+    showToast(heading + count, description, { report: `ReadX 诊断\n${report}` });
   }
   function finish(batch, retry) {
     scan = null;

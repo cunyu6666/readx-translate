@@ -14,7 +14,7 @@ const messagesResponse = translations => ({ content: [
   { type: 'text', text: JSON.stringify({ translations }) }
 ], usage: { input_tokens: 3, output_tokens: 2 } });
 
-function worker(store = {}, grants = []) {
+function worker(store = {}, grants = [], abortSignal = AbortSignal) {
   const requests = [];
   const permissions = new Set([miniMaxOrigin, ...grants]);
   const storage = {
@@ -27,7 +27,7 @@ function worker(store = {}, grants = []) {
   const event = { addListener() {} };
   let onMessage;
   const ctx = vm.createContext({
-    URL, AbortController, AbortSignal, setTimeout, crypto,
+    URL, AbortController, AbortSignal: abortSignal, setTimeout, crypto,
     chrome: {
       storage: { local: storage, onChanged: event },
       permissions: { contains: async ({ origins }) => origins.every(origin => permissions.has(origin)) },
@@ -53,7 +53,7 @@ function worker(store = {}, grants = []) {
     const rejection = rejectRequest?.(request);
     if (rejection) return { ok: false, status: rejection.status, json: async () => rejection.body };
     const json = await respondToFetch(request);
-    return { ok: true, json: async () => json };
+    return { ok: true, json: typeof json === 'function' ? json : async () => json };
   };
   vm.runInContext(loadSource('background.js'), ctx);
   function send(message, sender = admin) {
@@ -70,6 +70,18 @@ function worker(store = {}, grants = []) {
       return send({ type: 'translate', items: [item], revision: revision ?? (await state()).revision }, tab);
     }
   };
+}
+
+async function pageEngine(app) {
+  const timers = [];
+  const ctx = vm.createContext({
+    setTimeout: callback => timers.push(callback), clearTimeout() {},
+    chrome: { runtime: { sendMessage: message => app.send(message, tab) } }
+  });
+  vm.runInContext(loadSource('engine.js'), ctx);
+  const engine = ctx.READX_ENGINE;
+  engine.start((await app.state()).revision);
+  return { engine, async drain() { while (timers.length) await timers.shift()(); } };
 }
 
 test('existing MiniMax credentials and default-model cache survive upgrading and switching back', async () => {
@@ -167,19 +179,11 @@ test('invalid rows stay untranslated while valid rows and later batches are cach
     return messagesResponse(rows.reverse());
   });
 
-  const timers = [];
-  const ctx = vm.createContext({
-    setTimeout: callback => timers.push(callback),
-    clearTimeout() {},
-    chrome: { runtime: { sendMessage: message => app.send(message, tab) } }
-  });
-  vm.runInContext(loadSource('engine.js'), ctx);
-  const engine = ctx.READX_ENGINE;
-  engine.start((await app.state()).revision);
+  const { engine, drain } = await pageEngine(app);
   const sources = ['Valid row', 'Found 12 results', 'Hello {name}', 'Missing row', 'Duplicate row',
     ...Array.from('abcdefghijklmnopqrst', letter => `Another row ${letter}`)];
   const pending = sources.map(source => engine.translate(source, item.context));
-  while (timers.length) await timers.shift()();
+  await drain();
   const results = structuredClone(await Promise.all(pending));
   assert.deepEqual(results[0], { target: '译文' });
   assert.ok(results.slice(1, 5).every(row => row.error === 'INVALID_TRANSLATION'));
@@ -197,7 +201,7 @@ test('invalid rows stay untranslated while valid rows and later batches are cach
   engine.start((await app.state()).revision);
   app.setResponse(() => messagesResponse([{ id: '0', text: '找到 12 条结果' }]));
   const retried = engine.translate(sources[1], item.context);
-  await timers.shift()();
+  await drain();
   assert.equal((await retried).target, '找到 12 条结果');
   assert.equal(app.requests.length, 3);
 });
@@ -274,6 +278,63 @@ test('unreadable responses stop after one split without submitting the backlog',
   const check = await app.send({ type: 'model:check', provider: 'minimax', model: 'MiniMax-M3',
     endpoint: 'https://api.minimax.cn/anthropic/v1/messages' });
   assert.deepEqual(check, { ok: false, error: 'INVALID_RESPONSE' });
+});
+
+test('a timeout with a readable half preserves its translations and shrinks later requests', async () => {
+  const store = {};
+  const app = worker(store, ['https://gateway.example.com/*']);
+  await app.save({ provider: 'custom-chat', endpoint: 'https://gateway.example.com/v1/chat/completions',
+    model: 'deepseek-v4.1-flash', apiKey: 'test-key' });
+  const { engine, drain } = await pageEngine(app);
+  const sources = Array.from('abcdefghijklmnopqrstuvwxyz', letter => [`First paragraph ${letter}`, `Extra paragraph ${letter}`]).flat();
+  const sizes = [];
+  app.setResponse(({ body }) => {
+    const { items } = JSON.parse(body.messages.at(-1).content);
+    sizes.push(items.length);
+    if (sizes.length <= 2) throw new DOMException('Test deadline', 'TimeoutError');
+    const content = JSON.stringify({ translations: items.map(({ id }) => ({ id, text: '示例' })) });
+    return { choices: [{ message: { content }, finish_reason: 'stop' }] };
+  });
+  const jobs = sources.map(source => engine.translate(source, item.context));
+  await drain();
+  const results = await Promise.all(jobs);
+  assert.deepEqual(sizes.slice(0, 3), [24, 12, 12]);
+  assert.ok(sizes.length > 3 && sizes.slice(3).every(size => size <= 12));
+  assert.ok(results.slice(0, 12).every(row => row.error === 'BATCH_TIMEOUT'));
+  assert.ok(results.slice(12).every(row => row.target === '示例'));
+  assert.equal(store.translationCacheV2.length, 40);
+  const { attempts } = results[0].diagnostic;
+  assert.deepEqual(Array.from(attempts, attempt => attempt.reason), ['TIMEOUT', 'TIMEOUT', undefined]);
+  assert.ok(attempts.every(attempt => attempt.timeoutMs === 25000 && attempt.maxTokens === 8192));
+});
+
+test('persistent gateway timeouts distinguish the attempted batch from the unsent backlog', async () => {
+  const app = worker({ modelConfig: { apiKey: 'test-key' } });
+  const { engine, drain } = await pageEngine(app);
+  const sources = Array.from('abcdefghijklmnopqrstuvwxyz', letter => `Example paragraph ${letter}`);
+  app.setHTTPError(() => ({ status: 504, body: {} }));
+  const jobs = sources.map(source => engine.translate(source, item.context));
+  await drain();
+  const results = await Promise.all(jobs);
+  assert.equal(app.requests.length, 3);
+  assert.ok(results.slice(0, 24).every(row => row.error === 'TIMEOUT'));
+  assert.ok(results.slice(24).every(row => row.error === 'TIMEOUT_DEFERRED'));
+  assert.ok(results[24].diagnostic.attempts.every(attempt => attempt.reason === 'TIMEOUT' && attempt.httpStatus === 504));
+});
+
+test('a deadline reached while receiving the response body reports a timeout', async () => {
+  const deadline = new AbortController();
+  const app = worker({ modelConfig: { apiKey: 'test-key' } }, [], {
+    any: AbortSignal.any, timeout: () => deadline.signal
+  });
+  app.setResponse(() => () => {
+    deadline.abort(new DOMException('Test deadline', 'TimeoutError'));
+    throw new DOMException('Body read aborted', 'AbortError');
+  });
+  const { error, diagnostic } = (await app.translate()).items[0];
+  assert.equal(error, 'TIMEOUT');
+  assert.equal(diagnostic.attempts[0].reason, 'TIMEOUT');
+  assert.ok(diagnostic.attempts[0].elapsedMs >= 0);
 });
 
 test('model batches use an estimated output budget instead of an input character limit', async () => {
