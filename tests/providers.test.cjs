@@ -182,7 +182,13 @@ test('invalid rows stay untranslated while valid rows and later batches are cach
   while (timers.length) await timers.shift()();
   const results = structuredClone(await Promise.all(pending));
   assert.deepEqual(results[0], { target: '译文' });
-  assert.deepEqual(results.slice(1, 5), Array.from({ length: 4 }, () => ({ error: 'INVALID_TRANSLATION' })));
+  assert.ok(results.slice(1, 5).every(row => row.error === 'INVALID_TRANSLATION'));
+  const diagnostic = results[1].diagnostic;
+  assert.ok(results.slice(1, 5).every(row => row.diagnostic.id === diagnostic.id));
+  assert.deepEqual(diagnostic.attempts[0].validation, {
+    NUMBER_MISMATCH: 1, PLACEHOLDER_MISMATCH: 1, MISSING_ID: 1, DUPLICATE_ID: 1
+  });
+  assert.doesNotMatch(JSON.stringify(diagnostic), /Found 12 results|Hello \{name\}|找到|test-key|minimax\.cn/);
   assert.deepEqual(results.at(-1), { target: '译文' });
   assert.equal(app.requests.length, 2);
   assert.deepEqual(store.translationCacheV2.map(([key]) => JSON.parse(key)[2]), [sources[0], ...sources.slice(5)]);
@@ -216,6 +222,11 @@ test('truncated and malformed batches split once and retain a readable half', as
     assert.deepEqual(sizes, [4, 2, 2]);
     assert.deepEqual(result.items.map(row => row.target), ['译文 One', '译文 Two', null, null]);
     assert.equal(result.items[2].error, 'INVALID_TRANSLATION');
+    const { attempts } = result.items[2].diagnostic;
+    assert.deepEqual(attempts.map(attempt => attempt.items), [4, 2, 2]);
+    const reason = stopReason === 'max_tokens' ? 'OUTPUT_TRUNCATED' : 'INVALID_MODEL_JSON';
+    assert.deepEqual(attempts.map(attempt => attempt.reason), [reason, undefined, reason]);
+    assert.ok(attempts.every(attempt => attempt.maxTokens === 8192 && attempt.outputTokens === 2));
     assert.equal(store.translationCacheV2.length, 2);
     assert.deepEqual(store.modelUsage, { calls: 3, input: 9, output: 6 });
   }
@@ -250,7 +261,10 @@ test('unreadable responses stop after one split without submitting the backlog',
   const result = await app.send({ type: 'translate', items, revision }, tab);
   assert.equal(app.requests.length, 3);
   assert.ok(JSON.parse(app.requests[0].body.messages[0].content).items.length < items.length);
-  assert.deepEqual(result.items, items.map(row => ({ ...row, target: null, error: 'INVALID_RESPONSE' })));
+  assert.deepEqual(result.items.map(({ source, context, target, error }) => ({ source, context, target, error })),
+    items.map(row => ({ ...row, target: null, error: 'INVALID_RESPONSE' })));
+  assert.equal(new Set(result.items.map(row => row.diagnostic.id)).size, 1);
+  assert.deepEqual(result.items[0].diagnostic.attempts.map(attempt => attempt.reason), Array(3).fill('UNKNOWN_ID'));
   assert.equal((await app.send({ type: 'config:read' })).count, 0);
 
   app.setResponse(() => null);
@@ -356,8 +370,13 @@ test('a provider rejecting the higher output limit falls back for the active mod
 
 test('unrelated bad requests do not lower the output limit or retry', async () => {
   const app = worker({ modelConfig: { apiKey: 'test-key' } });
-  app.setHTTPError(() => ({ status: 400, body: { error: { message: 'Unknown model.' } } }));
-  assert.equal((await app.translate()).items[0].error, 'HTTP_400');
+  const providerMessage = 'Unknown model. Private gateway detail.';
+  app.setHTTPError(() => ({ status: 400, body: { error: { message: providerMessage } } }));
+  const { error, diagnostic } = (await app.translate()).items[0];
+  assert.equal(error, 'HTTP_400');
+  assert.equal(diagnostic.attempts[0].httpStatus, 400);
+  assert.equal(diagnostic.attempts[0].reason, 'HTTP_400');
+  assert.ok(!JSON.stringify(diagnostic).includes(providerMessage));
   assert.deepEqual(app.requests.map(({ body }) => body.max_tokens), [8192]);
 });
 

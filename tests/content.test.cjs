@@ -5,29 +5,39 @@ const { test } = require('node:test');
 const vm = require('node:vm');
 
 // Only the DOM surface used by the content script is needed for this fixture.
-function element() {
+function element(tag, elements = []) {
   const attributes = new Map();
-  return {
+  const events = new Map();
+  const node = {
+    tag,
     nodeType: 1, isConnected: true, hidden: false,
     closest: () => null, matches: () => false,
     getAttribute: name => attributes.get(name) ?? null,
     setAttribute: (name, value) => attributes.set(name, value),
     removeAttribute: name => attributes.delete(name),
-    append() {}, prepend() {}, replaceChildren() {}, toggleAttribute() {}, addEventListener() {},
+    append() {}, prepend() {}, replaceChildren() {}, toggleAttribute() {}, after() {},
+    select() { this.selected = true; },
+    addEventListener: (type, handler) => events.set(type, handler),
+    click: () => events.get('click')(),
     attachShadow: () => element()
   };
+  elements.push(node);
+  return node;
 }
 
-function page() {
+function page({ failure, clipboard = true } = {}) {
   const paragraph = element();
   paragraph.setAttribute('title', 'Read more');
   const text = { nodeType: 3, isConnected: true, parentElement: paragraph, nodeValue: 'Hello world' };
   const requests = [];
+  const elements = [];
+  const copied = [];
   let revision = 'first';
   let onMessage;
   let finished;
   const ctx = vm.createContext({
     console, crypto, performance,
+    navigator: clipboard ? { clipboard: { writeText: async value => copied.push(value) } } : {},
     // Timers and mutation callbacks are unnecessary for this synchronous page fixture.
     setTimeout() {}, clearTimeout() {}, setInterval() {},
     location: { hostname: 'example.com', pathname: '/', search: '', hash: '' },
@@ -37,26 +47,29 @@ function page() {
     CSSStyleSheet: class { replaceSync() {} },
     window: { addEventListener() {} },
     document: {
-      body: element(), createElement: element, addEventListener() {},
+      body: element(), createElement: tag => element(tag, elements), addEventListener() {},
       createTreeWalker() {
         const nodes = [paragraph, text];
         return { currentNode: null, nextNode() { this.currentNode = nodes.shift(); return Boolean(this.currentNode); } };
       }
     },
     READX_DICTIONARY: {},
+    READX_ERROR_MESSAGE: code => code,
     READX_ENGINE: {
       eligible: source => /[a-z]/i.test(source),
       start() {}, stop() {}, clearMemory() {},
       translate: async source => {
         requests.push({ revision, source });
+        if (failure) return failure;
         return { target: revision === 'first' ? '旧译文' : '新译文' };
       }
     },
     chrome: { runtime: {
+      getManifest: () => ({ version: '2.1.0' }),
       onMessage: { addListener: handler => { onMessage = handler; } },
       sendMessage: async message => {
         if (message.type === 'state:read') return { configured: true, revision };
-        if (message.type === 'status:report' && message.state === 'done') finished?.();
+        if (message.type === 'status:report' && ['done', 'error'].includes(message.state)) finished?.(message);
       }
     } }
   });
@@ -68,7 +81,7 @@ function page() {
     return done;
   }
   return {
-    text, paragraph, requests, send, run,
+    text, paragraph, requests, elements, copied, send, run,
     changeProvider() {
       revision = 'second';
       send({ type: 'page:invalidate', clearCache: true, before: Date.now() + 1 });
@@ -109,4 +122,25 @@ test('provider retry preserves page edits made since the previous translation', 
   assert.equal(app.requests.at(-1).source, 'Changed by the page');
   app.send({ type: 'page:toggle' });
   assert.equal(app.text.nodeValue, 'Changed by the page');
+});
+
+test('copying an error exports one diagnostic per batch and has a manual fallback', async () => {
+  const failure = { error: 'TRUNCATED', diagnostic: { id: 'batch-id', provider: 'minimax',
+    model: 'MiniMax-M3', attempts: [{ items: 2, maxTokens: 8192, reason: 'OUTPUT_TRUNCATED' }] } };
+  for (const clipboard of [true, false]) {
+    const app = page({ failure, clipboard });
+    const status = await app.run({ type: 'page:toggle', canStart: true });
+    assert.equal(status.code, 'TRUNCATED');
+    const button = app.elements.find(node => node.tag === 'button' && node.textContent === '复制诊断');
+    await button.click();
+    const field = app.elements.find(node => node.tag === 'textarea');
+    if (clipboard) assert.equal(button.textContent, '已复制');
+    else assert.ok(field.readOnly && field.selected);
+    const report = app.copied[0] || field.value;
+    const data = JSON.parse(report.split('\n').slice(1).join('\n'));
+    assert.deepEqual(data.errors, { TRUNCATED: 2 });
+    assert.equal(data.batches.length, 1);
+    assert.equal(data.batches[0].attempts[0].reason, 'OUTPUT_TRUNCATED');
+    assert.doesNotMatch(report, /Hello world|Read more|example\.com|batch-id/);
+  }
 });

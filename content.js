@@ -43,7 +43,7 @@
     const batch = scan;
     if (batch) batch.total++;
     const result = local === undefined ? engine.translate(source, context) : Promise.resolve({ target: local });
-    const settled = result.then(({ target, error }) => {
+    const settled = result.then(({ target, error, diagnostic }) => {
       if (!isCurrent(request)) return;
       if (valid()) {
         if (error === 'SETTINGS_CHANGED') { cancel(); return; }
@@ -55,10 +55,16 @@
         } else if (error) {
           if (batch) {
             batch.failed++;
+            batch.errors[error] = (batch.errors[error] || 0) + 1;
+            if (diagnostic && !batch.diagnostics.has(diagnostic.id)) {
+              batch.diagnostics.set(diagnostic.id, diagnostic);
+              if (batch.diagnostics.size > 8) batch.diagnostics.delete(batch.diagnostics.keys().next().value);
+            }
             if (!batch.code || batch.code === 'OVERFLOW' ||
                 (batch.code === 'INVALID_TRANSLATION' && error !== 'OVERFLOW')) batch.code = error;
           } else if (!pageStatus.code) {
-            publish(hasTranslations() ? 'partial' : 'error', { code: error });
+            showFailure({ code: error, failed: 1, errors: { [error]: 1 },
+              diagnostics: diagnostic ? new Map([[diagnostic.id, diagnostic]]) : new Map() }, hasTranslations());
           }
         }
       }
@@ -219,6 +225,7 @@
       [data-issue]{border-color:#ebcfb9;border-left:3px solid #d97757}p{margin:0}.title{font:500 16px/1.4 ui-serif,Georgia,"Songti SC","Noto Serif CJK SC","Source Han Serif SC",serif;color:#141413}[data-issue] .title{color:#8a4b1f}.detail{margin-top:4px;color:#5e5d59}
       progress{appearance:none;display:block;width:100%;height:3px;margin:12px 0 0;border:0;border-radius:3px;overflow:hidden;background:#e8e6dc}progress[hidden]{display:none}progress::-webkit-progress-bar{background:#e8e6dc}progress::-webkit-progress-value{background:#d97757}progress:indeterminate{background:linear-gradient(90deg,#e8e6dc 0 33%,#d97757 33% 63%,#e8e6dc 63%)}
       .actions{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-top:12px;color:#73726c}button{font-family:inherit;font-size:12px;font-weight:600;line-height:1.4;border:1px solid #d1cfc5;border-radius:8px;padding:6px 11px;cursor:pointer;color:#141413;background:transparent}button:hover{background:#f0eee6}button:first-child:not(:only-child){color:#faf9f5;background:#141413;border-color:#141413}button:focus-visible{outline:2px solid #d97757;outline-offset:2px}
+      textarea{box-sizing:border-box;width:100%;min-height:100px;margin-top:8px;padding:6px;border:1px solid #d1cfc5;border-radius:6px;background:#fff;color:#141413;font:12px monospace}
     `);
     root.adoptedStyleSheets = [sheet];
     toastView = document.createElement('section');
@@ -238,25 +245,51 @@
   function toastButton(label, run) {
     const button = document.createElement('button');
     button.type = 'button'; button.textContent = label;
-    button.addEventListener('click', run);
+    button.addEventListener('click', () => run(button));
     actions.append(button);
+  }
+  async function copyDiagnostic(button, report) {
+    try {
+      await navigator.clipboard.writeText(report);
+      if (button.isConnected) button.textContent = '已复制';
+    } catch {
+      if (!button.isConnected) return;
+      const field = document.createElement('textarea');
+      field.readOnly = true;
+      field.value = report;
+      field.setAttribute('aria-label', 'ReadX 诊断信息');
+      // Keep the selection inside the closed shadow root.
+      button.after(field);
+      field.select();
+      let copied = false;
+      try { copied = Boolean(document.execCommand?.('copy')); } catch { /* Offer manual copying below. */ }
+      if (copied) {
+        field.remove();
+        button.textContent = '已复制';
+        button.focus();
+      } else {
+        button.textContent = '请手动复制';
+        button.disabled = true;
+      }
+    }
   }
   function dismissToast() { dismissed = true; hideToast(); }
   document.addEventListener('keydown', event => {
     if (event.key === 'Escape' && toast && !toast.hidden && !event.defaultPrevented) dismissToast();
   });
-  function showToast(heading, description, { working = false, issue = false, duration = 0 } = {}) {
+  function showToast(heading, description, { working = false, report, duration = 0 } = {}) {
     if (dismissed) return;
     if (!toast?.isConnected) makeToast();
     clearTimeout(toastTimer);
     toast.hidden = false;
-    toastView.toggleAttribute('data-issue', issue);
+    toastView.toggleAttribute('data-issue', Boolean(report));
     title.textContent = heading; detail.textContent = description;
     progress.hidden = !working; progress.removeAttribute('value');
     progress.setAttribute('aria-label', '首轮翻译段落处理进度');
     actions.replaceChildren();
-    if (issue) {
+    if (report) {
       toastButton('重试', () => start('retry'));
+      toastButton('复制诊断', button => copyDiagnostic(button, report));
       toastButton('打开设置', () => {
         const current = pageStatus.sequence;
         chrome.runtime.sendMessage({ type: 'settings:open', source: sourceToken }).then(reply => {
@@ -299,7 +332,8 @@
     const request = epoch;
     runStarted = Date.now();
     // Count occurrences in this synchronous scan: one text node or whitelisted attribute per segment.
-    const batch = { visible, total: 0, settled: 0, success: 0, failed: 0, updated: 0, jobs: [] };
+    const batch = { visible, total: 0, settled: 0, success: 0, failed: 0, updated: 0, jobs: [],
+      errors: {}, diagnostics: new Map() };
     scan = batch;
     publish('working', { keepIssue: retry || mode === 'dictionary' });
     if (visible) {
@@ -337,14 +371,24 @@
       if (isCurrent(request)) { batch.code = 'NETWORK_ERROR'; finish(batch, retry); }
     }
   }
+  function showFailure(batch, partial) {
+    publish(partial ? 'partial' : 'error', { code: batch.code });
+    const heading = partial ? '部分翻译未完成' : '翻译未完成';
+    const count = batch.failed ? ` · ${batch.failed} 段待重试` : '';
+    const version = chrome.runtime.getManifest().version;
+    const report = JSON.stringify({
+      version, status: partial ? 'partial' : 'error', error: batch.code,
+      segments: { scanned: batch.total, translated: batch.success, failed: batch.failed },
+      errors: batch.errors, batches: [...batch.diagnostics.values()].map(({ provider, model, attempts }) => ({ provider, model, attempts }))
+    }, null, 2);
+    showToast(heading + count, globalThis.READX_ERROR_MESSAGE(batch.code), { report: `ReadX 诊断\n${report}` });
+  }
   function finish(batch, retry) {
     scan = null;
     if (enabled && pending.size && timer === null) timer = setTimeout(flush, 60);
     if (batch.code) {
       const partial = batch.success > 0 || hasTranslations();
-      publish(partial ? 'partial' : 'error', { code: batch.code });
-      const heading = partial ? (batch.failed ? `部分翻译未完成 · ${batch.failed} 段待重试` : '部分翻译未完成') : '翻译未完成';
-      if (batch.visible) showToast(heading, globalThis.READX_ERROR_MESSAGE(batch.code), { issue: true });
+      showFailure(batch, partial);
     } else {
       const done = batch.success > 0 || hasTranslations();
       publish(done ? 'done' : 'empty');

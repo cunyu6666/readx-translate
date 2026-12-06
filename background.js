@@ -91,29 +91,43 @@ function placeholders(text) {
   return (text.match(/\{\{[^{}]+\}\}|\$\{[^{}]+\}|\{[\w.:-]+\}|%(?:\d+\$)?[sdif]|%\([^)]+\)[sdif]/g) || []).sort();
 }
 function parseResult(body, items) {
-  if (body?.stop_reason === 'max_tokens') return { error: 'TRUNCATED' };
-  if (!Array.isArray(body?.content)) return { error: 'INVALID_RESPONSE' };
+  if (body?.stop_reason === 'max_tokens') return { error: 'TRUNCATED', reason: 'OUTPUT_TRUNCATED' };
+  if (!Array.isArray(body?.content)) return { error: 'INVALID_RESPONSE', reason: 'MISSING_CONTENT' };
   const text = body.content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n').trim();
+  if (!text) return { error: 'INVALID_RESPONSE', reason: 'EMPTY_CONTENT' };
   let parsed;
   try { parsed = JSON.parse(text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')); }
-  catch { return { error: 'INVALID_RESPONSE' }; }
-  if (!Array.isArray(parsed?.translations) || !parsed.translations.length) return { error: 'INVALID_RESPONSE' };
+  catch { return { error: 'INVALID_RESPONSE', reason: 'INVALID_MODEL_JSON' }; }
+  if (!Array.isArray(parsed?.translations) || !parsed.translations.length) {
+    return { error: 'INVALID_RESPONSE', reason: 'MISSING_TRANSLATIONS' };
+  }
   const expectedIds = new Set(items.map(item => item.id));
   const byId = new Map();
   for (const row of parsed.translations) {
     // An unknown ID may indicate that all subsequent translations are shifted.
-    if (!expectedIds.has(row?.id)) return { error: 'INVALID_RESPONSE' };
-    const valid = !byId.has(row.id) && typeof row.text === 'string' && row.text.length <= 3000;
-    byId.set(row.id, valid ? row.text.trim() : null);
+    if (!expectedIds.has(row?.id)) return { error: 'INVALID_RESPONSE', reason: 'UNKNOWN_ID' };
+    if (byId.has(row.id)) byId.set(row.id, { reason: 'DUPLICATE_ID' });
+    else if (typeof row.text !== 'string') byId.set(row.id, { reason: 'INVALID_TEXT' });
+    else if (row.text.length > 3000) byId.set(row.id, { reason: 'TEXT_TOO_LONG' });
+    else byId.set(row.id, { text: row.text.trim() });
   }
   const numbers = value => (value.match(/\d+(?:[.,]\d+)*/g) || []).sort();
+  const validation = {};
   const results = items.map(item => {
-    const translated = byId.get(item.id);
-    if (!translated || JSON.stringify(placeholders(item.source)) !== JSON.stringify(placeholders(translated)) ||
-        JSON.stringify(numbers(item.source)) !== JSON.stringify(numbers(translated))) return null;
-    return translated;
+    const row = byId.get(item.id);
+    let reason = row?.reason;
+    if (!row) reason = 'MISSING_ID';
+    else if (!reason && !row.text) reason = 'EMPTY_TEXT';
+    else if (!reason && JSON.stringify(placeholders(item.source)) !== JSON.stringify(placeholders(row.text))) {
+      reason = 'PLACEHOLDER_MISMATCH';
+    } else if (!reason && JSON.stringify(numbers(item.source)) !== JSON.stringify(numbers(row.text))) {
+      reason = 'NUMBER_MISMATCH';
+    }
+    if (!reason) return row.text;
+    validation[reason] = (validation[reason] || 0) + 1;
+    return null;
   });
-  return { results };
+  return { results, validation };
 }
 async function rejectsOutputLimit(response) {
   if (response.status !== 400 && response.status !== 422) return false;
@@ -124,7 +138,7 @@ async function rejectsOutputLimit(response) {
   const limitMessage = /\b(?:at most|less than|too high|too large|maximum|limit|range|exceeds?|exceeded)\b|>/i;
   return outputField.test(`${error?.param || ''} ${message}`) && limitMessage.test(message);
 }
-async function invoke(items, cfg, version = settingsEpoch) {
+async function invoke(items, cfg, version, attempts) {
   if (!cfg.apiKey) throw new Error('NOT_CONFIGURED');
   const endpoint = providers.resolveEndpoint(cfg.provider, cfg.endpoint);
   if (!await chrome.permissions.contains(providers.permission(endpoint))) throw new Error('API_PERMISSION_REQUIRED');
@@ -135,10 +149,13 @@ async function invoke(items, cfg, version = settingsEpoch) {
       return sources.some(source => source.includes(match));
     }));
   const input = JSON.stringify({ glossary: terms, items });
+  const estimatedOutput = items.reduce((total, item) => total + estimateOutputTokens(item.source), 0);
   let canRetry = true;
   while (true) {
     if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
     const maxTokens = outputTokenLimit;
+    const attempt = { items: items.length, estimatedOutput, maxTokens };
+    attempts?.push(attempt);
     const controller = new AbortController();
     activeControllers.add(controller);
     try {
@@ -146,14 +163,17 @@ async function invoke(items, cfg, version = settingsEpoch) {
         method: 'POST', redirect: 'error', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]),
         ...providers.request(cfg, prompt, input, maxTokens)
       });
+      if (Number.isInteger(response.status)) attempt.httpStatus = response.status;
       if (!response.ok) {
         if (maxTokens > COMPATIBLE_OUTPUT_LIMIT && await rejectsOutputLimit(response)) {
+          attempt.reason = 'OUTPUT_LIMIT_REJECTED';
           if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
           outputTokenLimit = COMPATIBLE_OUTPUT_LIMIT;
           batchTokenBudget = Math.min(batchTokenBudget, batchBudgetFor(outputTokenLimit));
           continue;
         }
         const error = new Error(response.status === 401 || response.status === 403 ? 'AUTH_OR_NETWORK_BLOCKED' : response.status === 429 ? 'RATE_LIMIT' : `HTTP_${response.status}`);
+        attempt.reason = error.message;
         if (canRetry && (response.status === 429 || response.status >= 500)) {
           canRetry = false;
           await new Promise(resolve => setTimeout(resolve, 1000)); continue;
@@ -161,13 +181,21 @@ async function invoke(items, cfg, version = settingsEpoch) {
         throw error;
       }
       let body;
-      try { body = await response.json(); } catch { throw new Error('INVALID_RESPONSE'); }
+      try { body = await response.json(); }
+      catch { attempt.reason = 'INVALID_HTTP_JSON'; throw new Error('INVALID_RESPONSE'); }
       const normalized = providers.response(cfg.provider, body);
       const parsed = parseResult(normalized, items);
       const usage = normalized?.usage || {};
+      if (['max_tokens', 'end_turn', 'stop', 'stop_sequence', 'tool_use', 'tool_calls', 'function_call', 'content_filter', 'refusal', 'pause_turn']
+        .includes(normalized?.stop_reason)) attempt.stopReason = normalized.stop_reason;
+      if (Number.isSafeInteger(usage.input_tokens)) attempt.inputTokens = usage.input_tokens;
+      if (Number.isSafeInteger(usage.output_tokens)) attempt.outputTokens = usage.output_tokens;
+      if (parsed.reason) attempt.reason = parsed.reason;
+      if (parsed.validation && Object.keys(parsed.validation).length) attempt.validation = parsed.validation;
       return { ...parsed, results: parsed.results ?? items.map(() => null),
         usage: { input_tokens: Number(usage.input_tokens) || 0, output_tokens: Number(usage.output_tokens) || 0 } };
     } catch (error) {
+      attempt.reason ||= publicError(error);
       if (canRetry && error instanceof TypeError) {
         canRetry = false;
         await new Promise(resolve => setTimeout(resolve, 1000)); continue;
@@ -180,13 +208,13 @@ function publicError(error) {
   const known = new Set(['NOT_CONFIGURED','INVALID_ENDPOINT','API_PERMISSION_REQUIRED','AUTH_OR_NETWORK_BLOCKED','RATE_LIMIT','INVALID_RESPONSE','TRUNCATED','SETTINGS_CHANGED','DISABLED','CACHE_WRITE_FAILED']);
   return known.has(error?.message) || /^HTTP_\d{3}$/.test(error?.message || '') ? error.message : error?.name === 'TimeoutError' || error?.name === 'AbortError' ? 'TIMEOUT' : 'NETWORK_ERROR';
 }
-async function translateBatch(items, cfg, version) {
+async function translateBatch(items, cfg, version, attempts) {
   if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
   const { customDictionary = {} } = await chrome.storage.local.get(['customDictionary']);
   if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
   const epoch = cacheEpoch;
   const options = { ...cfg, customDictionary };
-  const first = await invoke(items, options, version);
+  const first = await invoke(items, options, version, attempts);
   const calls = [first];
   if (first.error && items.length > 1) {
     // Split once. Stop the backlog if the model cannot produce a usable response for either half.
@@ -200,8 +228,8 @@ async function translateBatch(items, cfg, version) {
     if (first.error === 'TRUNCATED' && version === settingsEpoch) {
       batchTokenBudget = Math.min(batchTokenBudget, Math.ceil(half));
     }
-    calls.push(await invoke(items.slice(0, middle), options, version));
-    calls.push(await invoke(items.slice(middle), options, version));
+    calls.push(await invoke(items.slice(0, middle), options, version, attempts));
+    calls.push(await invoke(items.slice(middle), options, version, attempts));
   }
   if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
   const replies = calls.length === 1 ? calls : calls.slice(1);
@@ -259,19 +287,25 @@ function queueDrain() {
         group.push({ key, ...job });
         tokens += cost;
       }
-      const version = group[0].version;
+      const { cfg, version } = group[0];
+      // Share only fixed labels, request sizes, token counts and a safe model identifier.
+      const diagnostic = { id: crypto.randomUUID(), provider: cfg.provider, attempts: [] };
+      if (typeof cfg.model === 'string' && cfg.model.length <= 100 && /^[\w.:-]+(?:\/[\w.:-]+)*$/.test(cfg.model) &&
+          !/^(?:sk-|ghp_|github_pat_)/i.test(cfg.model) && (!cfg.apiKey || !cfg.model.includes(cfg.apiKey))) {
+        diagnostic.model = cfg.model;
+      }
       try {
         const items = group.map((job, index) => ({ id: String(index), source: job.item.source, context: job.item.context }));
-        const targets = await translateBatch(items, group[0].cfg, version);
+        const targets = await translateBatch(items, cfg, version, diagnostic.attempts);
         if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
         group.forEach((job, index) => job.resolve(targets[index]
           ? { ...job.item, target: targets[index] }
-          : { ...job.item, target: null, error: 'INVALID_TRANSLATION' }));
+          : { ...job.item, target: null, error: 'INVALID_TRANSLATION', diagnostic }));
       } catch (error) {
         const code = version === settingsEpoch ? publicError(error) : 'SETTINGS_CHANGED';
         // Stop only this configuration's backlog; an old request cannot fail a fresh retry.
         for (const [key, job] of pending) if (job.version === version) {
-          job.resolve({ ...job.item, target: null, error: code }); pending.delete(key);
+          job.resolve({ ...job.item, target: null, error: code, diagnostic }); pending.delete(key);
         }
       }
       for (const job of group) pending.delete(job.key);
