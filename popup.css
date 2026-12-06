@@ -95,8 +95,8 @@ summary::marker { color: var(--clay); }
   transition: border-color .15s, background .15s;
 }
 .text-input { height: 38px; padding: 8px 11px; font: 13px var(--sans); }
-.text-input:hover:not(:disabled):not(:read-only), textarea:hover { border-color: var(--muted); }
-.text-input:read-only { background: var(--paper); color: var(--muted); }
+.text-input:hover:not(:disabled):not([readonly]), textarea:hover { border-color: var(--muted); }
+input.text-input:read-only { background: var(--paper); color: var(--muted); }
 select.text-input { cursor: pointer; }
 select.text-input:disabled { cursor: default; opacity: .55; }
 textarea {
