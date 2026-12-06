@@ -52,3 +52,5 @@ ReadX works on regular HTTP and HTTPS pages. It skips code blocks and editable a
 ## Development checks
 
 Run `node --test` for provider and configuration regression tests. Run `node --check` on the JavaScript files to check syntax. No dependency installation or build step is required.
+
+ReadX Settings bundles the Latin subset of [Source Serif 4](https://github.com/adobe-fonts/source-serif) under the [SIL Open Font License 1.1](fonts/OFL.txt).
