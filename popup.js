@@ -97,7 +97,8 @@ function syncModelControls() {
 }
 async function readModel() {
   const reply = await chrome.runtime.sendMessage({ type: 'config:read' });
-  if (!reply || reply.error) throw new Error();
+  // A background worker from before multi-provider support replies without profiles.
+  if (!reply || reply.error || !reply.profiles) throw new Error();
   return reply;
 }
 function renderUsage(reply) {
@@ -154,7 +155,7 @@ readModel().then(reply => {
   renderSettings(reply);
   if (reply.profiles[reply.activeProvider]?.hasKey && !hasSource) modelSection.open = false;
   refreshSource();
-}).catch(() => feedback('读取模型配置失败，请重新打开设置。', 'error'));
+}).catch(() => feedback('读取模型配置失败。如果刚更新过 ReadX，请在 chrome://extensions 点击 ReadX 的「重新加载」，再打开设置。', 'error'));
 for (const field of [endpoint, keyInput, model]) field.addEventListener('input', () => { feedback(''); syncModelControls(); });
 provider.addEventListener('change', () => { feedback(''); showProvider(); });
 
