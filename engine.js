@@ -53,7 +53,7 @@
         cache.set(job.key, row.target); job.resolve({ target: row.target });
       } else {
         const error = row?.error || reply?.error || 'NETWORK_ERROR';
-        stoppedBy ||= error;
+        if (error !== 'INVALID_TRANSLATION') stoppedBy ||= error;
         failed.set(job.key, error); job.resolve({ error });
       }
       waiting.delete(job.key);

@@ -81,25 +81,27 @@ function placeholders(text) {
   return (text.match(/\{\{[^{}]+\}\}|\$\{[^{}]+\}|\{[\w.:-]+\}|%(?:\d+\$)?[sdif]|%\([^)]+\)[sdif]/g) || []).sort();
 }
 function parseResult(body, items) {
-  if (body?.stop_reason === 'max_tokens') throw new Error('TRUNCATED');
-  if (!Array.isArray(body?.content)) throw new Error('INVALID_RESPONSE');
+  if (body?.stop_reason === 'max_tokens') return { error: 'TRUNCATED' };
+  if (!Array.isArray(body?.content)) return { error: 'INVALID_RESPONSE' };
   const text = body.content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n').trim();
   let parsed;
   try { parsed = JSON.parse(text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')); }
-  catch { throw new Error('INVALID_RESPONSE'); }
-  if (!Array.isArray(parsed?.translations) || parsed.translations.length !== items.length) throw new Error('INVALID_RESPONSE');
+  catch { return { error: 'INVALID_RESPONSE' }; }
+  if (!Array.isArray(parsed?.translations) || !parsed.translations.length) return { error: 'INVALID_RESPONSE' };
   const byId = new Map();
   for (const row of parsed.translations) {
-    if (typeof row?.id !== 'string' || byId.has(row.id) || typeof row.text !== 'string' || !row.text.trim() || row.text.length > 3000) throw new Error('INVALID_RESPONSE');
-    byId.set(row.id, row.text.trim());
+    if (typeof row?.id !== 'string') continue;
+    const valid = !byId.has(row.id) && typeof row.text === 'string' && row.text.length <= 3000;
+    byId.set(row.id, valid ? row.text.trim() : null);
   }
-  return items.map(item => {
+  const numbers = value => (value.match(/\d+(?:[.,]\d+)*/g) || []).sort();
+  const results = items.map(item => {
     const translated = byId.get(item.id);
-    if (!translated || JSON.stringify(placeholders(item.source)) !== JSON.stringify(placeholders(translated))) throw new Error('INVALID_RESPONSE');
-    const numbers = value => (value.match(/\d+(?:[.,]\d+)*/g) || []).sort();
-    if (JSON.stringify(numbers(item.source)) !== JSON.stringify(numbers(translated))) throw new Error('INVALID_RESPONSE');
+    if (!translated || JSON.stringify(placeholders(item.source)) !== JSON.stringify(placeholders(translated)) ||
+        JSON.stringify(numbers(item.source)) !== JSON.stringify(numbers(translated))) return null;
     return translated;
   });
+  return { results };
 }
 async function invoke(items, cfg, version = settingsEpoch) {
   if (!cfg.apiKey) throw new Error('NOT_CONFIGURED');
@@ -126,9 +128,10 @@ async function invoke(items, cfg, version = settingsEpoch) {
       let body;
       try { body = await response.json(); } catch { throw new Error('INVALID_RESPONSE'); }
       const normalized = providers.response(cfg.provider, body);
-      const results = parseResult(normalized, items);
-      const usage = normalized.usage || {};
-      return { results, usage: { input_tokens: Number(usage.input_tokens) || 0, output_tokens: Number(usage.output_tokens) || 0 } };
+      const parsed = parseResult(normalized, items);
+      const usage = normalized?.usage || {};
+      return { ...parsed, results: parsed.results ?? items.map(() => null),
+        usage: { input_tokens: Number(usage.input_tokens) || 0, output_tokens: Number(usage.output_tokens) || 0 } };
     } catch (error) {
       if (attempt === 0 && error instanceof TypeError) { await new Promise(resolve => setTimeout(resolve, 1000)); continue; }
       throw error;
@@ -144,22 +147,39 @@ async function translateBatch(items, cfg, version) {
   const { customDictionary = {} } = await chrome.storage.local.get(['customDictionary']);
   if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
   const epoch = cacheEpoch;
-  const result = await invoke(items, { ...cfg, customDictionary }, version);
+  const options = { ...cfg, customDictionary };
+  const first = await invoke(items, options, version);
+  const calls = [first];
+  if (first.error && items.length > 1) {
+    // Split once. Stop the backlog if the model cannot produce a usable response for either half.
+    const middle = Math.ceil(items.length / 2);
+    calls.push(await invoke(items.slice(0, middle), options, version));
+    calls.push(await invoke(items.slice(middle), options, version));
+  }
   if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
-  if (epoch === cacheEpoch) {
+  const replies = calls.length === 1 ? calls : calls.slice(1);
+  const results = replies.flatMap(reply => reply.results);
+  if (epoch === cacheEpoch && results.some(Boolean)) {
     const previous = new Map(cache);
     items.forEach((item, index) => {
+      if (!results[index]) return;
       const key = keyFor(item.source, item.context, cfg);
-      cache.delete(key); cache.set(key, result.results[index]);
+      cache.delete(key); cache.set(key, results[index]);
     });
     try { await persist(); }
     catch { if (epoch === cacheEpoch) cache = previous; throw new Error('CACHE_WRITE_FAILED'); }
   }
   // Usage is a cumulative token count only; no page content, API key or identity is logged.
   const data = await chrome.storage.local.get({ modelUsage: { calls: 0, input: 0, output: 0 } });
-  const old = data.modelUsage;
-  await chrome.storage.local.set({ modelUsage: { calls: old.calls + 1, input: old.input + result.usage.input_tokens, output: old.output + result.usage.output_tokens } });
-  return result.results;
+  const usage = data.modelUsage;
+  for (const call of calls) {
+    usage.calls++;
+    usage.input += call.usage.input_tokens;
+    usage.output += call.usage.output_tokens;
+  }
+  await chrome.storage.local.set({ modelUsage: usage });
+  if (replies.every(reply => reply.error)) throw new Error(first.error);
+  return results;
 }
 async function getTranslations(requestItems, cfg, version) {
   const jobs = requestItems.map(item => {
@@ -194,7 +214,9 @@ function queueDrain() {
         const items = group.map((job, index) => ({ id: String(index), source: job.item.source, context: job.item.context }));
         const targets = await translateBatch(items, group[0].cfg, version);
         if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
-        group.forEach((job, index) => job.resolve({ ...job.item, target: targets[index] }));
+        group.forEach((job, index) => job.resolve(targets[index]
+          ? { ...job.item, target: targets[index] }
+          : { ...job.item, target: null, error: 'INVALID_TRANSLATION' }));
       } catch (error) {
         const code = version === settingsEpoch ? publicError(error) : 'SETTINGS_CHANGED';
         // Stop only this configuration's backlog; an old request cannot fail a fresh retry.
@@ -308,6 +330,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       }
       const result = await invoke([{ id: '0', source: 'Save changes', context: 'settings:control' }], cfg, version);
       if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
+      if (!result.results[0]) throw new Error(result.error || 'INVALID_RESPONSE');
       return { ok: true, translation: result.results[0] };
     }
     if (message.type === 'cache:clear') {

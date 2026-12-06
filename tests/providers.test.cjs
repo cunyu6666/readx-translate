@@ -10,6 +10,9 @@ const miniMaxOrigin = 'https://api.minimax.cn/*';
 const admin = { id: 'readx', url: 'chrome-extension://readx/popup.html' };
 const tab = { id: 'readx', frameId: 0, documentLifecycle: 'active', url: 'https://example.com/',
   tab: { id: 1 } };
+const messagesResponse = translations => ({ content: [
+  { type: 'text', text: JSON.stringify({ translations }) }
+], usage: { input_tokens: 3, output_tokens: 2 } });
 
 function worker(store = {}, grants = []) {
   const requests = [];
@@ -146,6 +149,91 @@ test('OpenAI-style truncated and malformed responses surface translation failure
   assert.equal((await app.translate()).items[0].error, 'TRUNCATED');
   app.setResponse(() => ({ choices: [{ message: { content: null } }] }));
   assert.equal((await app.translate()).items[0].error, 'INVALID_RESPONSE');
+});
+
+test('invalid rows stay untranslated while valid rows and later batches are cached', async () => {
+  const store = { modelConfig: { apiKey: 'test-key' } };
+  const app = worker(store);
+  app.setResponse(({ body }) => {
+    const { items } = JSON.parse(body.messages[0].content);
+    const rows = items.filter(({ source }) => source !== 'Missing row')
+      .map(({ id, source }) => ({ id, text: source === 'Found 12 results' ? '找到 21 条结果' : '译文' }));
+    const duplicate = items.find(({ source }) => source === 'Duplicate row');
+    if (duplicate) rows.push({ id: duplicate.id, text: '第二条译文' });
+    return messagesResponse(rows.reverse());
+  });
+
+  const timers = [];
+  const ctx = vm.createContext({
+    setTimeout: callback => timers.push(callback),
+    clearTimeout() {},
+    chrome: { runtime: { sendMessage: message => app.send(message, tab) } }
+  });
+  vm.runInContext(loadSource('engine.js'), ctx);
+  const engine = ctx.READX_ENGINE;
+  engine.start((await app.state()).revision);
+  const sources = ['Valid row', 'Found 12 results', 'Hello {name}', 'Missing row', 'Duplicate row',
+    ...Array.from('abcdefgh', letter => `Another row ${letter}`)];
+  const pending = sources.map(source => engine.translate(source, item.context));
+  while (timers.length) await timers.shift()();
+  const results = structuredClone(await Promise.all(pending));
+  assert.deepEqual(results[0], { target: '译文' });
+  assert.deepEqual(results.slice(1, 5), Array.from({ length: 4 }, () => ({ error: 'INVALID_TRANSLATION' })));
+  assert.deepEqual(results.at(-1), { target: '译文' });
+  assert.equal(app.requests.length, 2);
+  assert.deepEqual(store.translationCacheV2.map(([key]) => JSON.parse(key)[2]), [sources[0], ...sources.slice(5)]);
+
+  engine.stop();
+  engine.start((await app.state()).revision);
+  app.setResponse(() => messagesResponse([{ id: '0', text: '找到 12 条结果' }]));
+  const retried = engine.translate(sources[1], item.context);
+  await timers.shift()();
+  assert.equal((await retried).target, '找到 12 条结果');
+  assert.equal(app.requests.length, 3);
+});
+
+test('truncated and malformed batches split once and retain a readable half', async () => {
+  for (const stopReason of ['max_tokens', 'end_turn']) {
+    const store = { modelConfig: { apiKey: 'test-key' } };
+    const app = worker(store);
+    const items = ['One', 'Two', 'Three', 'Four'].map(source => ({ ...item, source }));
+    const sizes = [];
+    app.setResponse(({ body }) => {
+      const { items } = JSON.parse(body.messages[0].content);
+      sizes.push(items.length);
+      if (items.length === 4 || items[0].source === 'Three') {
+        return { stop_reason: stopReason, content: [{ type: 'text', text: '{"translations":' }],
+          usage: { input_tokens: 3, output_tokens: 2 } };
+      }
+      return messagesResponse(items.map(({ id, source }) => ({ id, text: `译文 ${source}` })));
+    });
+    const { revision } = await app.state();
+    const result = await app.send({ type: 'translate', items, revision }, tab);
+    assert.deepEqual(sizes, [4, 2, 2]);
+    assert.deepEqual(result.items.map(row => row.target), ['译文 One', '译文 Two', null, null]);
+    assert.equal(result.items[2].error, 'INVALID_TRANSLATION');
+    assert.equal(store.translationCacheV2.length, 2);
+    assert.deepEqual(store.modelUsage, { calls: 3, input: 9, output: 6 });
+  }
+});
+
+test('unreadable responses stop after one split without submitting the backlog', async () => {
+  const app = worker({ modelConfig: { apiKey: 'test-key' } });
+  const items = Array.from('abcdefghijklm', letter => ({ ...item, source: `Row ${letter}` }));
+  app.setResponse(() => ({ content: [{ type: 'text', text: 'No JSON' }] }));
+  const { revision } = await app.state();
+  const result = await app.send({ type: 'translate', items, revision }, tab);
+  assert.equal(app.requests.length, 3);
+  assert.deepEqual(result.items, items.map(row => ({ ...row, target: null, error: 'INVALID_RESPONSE' })));
+  assert.equal((await app.send({ type: 'config:read' })).count, 0);
+
+  app.setResponse(() => null);
+  assert.equal((await app.translate()).items[0].error, 'INVALID_RESPONSE');
+
+  app.setResponse(() => messagesResponse([{ id: '0', text: '保存更改 42' }]));
+  const check = await app.send({ type: 'model:check', provider: 'minimax', model: 'MiniMax-M3',
+    endpoint: 'https://api.minimax.cn/anthropic/v1/messages' });
+  assert.deepEqual(check, { ok: false, error: 'INVALID_RESPONSE' });
 });
 
 test('switching providers aborts an active batch and leaves the new batch intact', async () => {
