@@ -217,10 +217,29 @@ test('truncated and malformed batches split once and retain a readable half', as
   }
 });
 
+test('shifted response IDs trigger batch recovery instead of caching mismatched translations', async () => {
+  const store = { modelConfig: { apiKey: 'test-key' } };
+  const app = worker(store);
+  const items = ['Title', 'Subtitle', 'Caption', 'Label'].map(source => ({ ...item, source }));
+  app.setResponse(({ body }) => {
+    const { items: requested } = JSON.parse(body.messages[0].content);
+    return messagesResponse(requested.map(({ id, source }) => ({
+      id: requested.length === items.length ? String(Number(id) + 1) : id,
+      text: `译文 ${source}`
+    })));
+  });
+  const { revision } = await app.state();
+  const result = await app.send({ type: 'translate', items, revision }, tab);
+  assert.equal(app.requests.length, 3);
+  assert.deepEqual(result.items.map(row => row.target), items.map(({ source }) => `译文 ${source}`));
+  assert.deepEqual(store.translationCacheV2.map(([key, text]) => [JSON.parse(key)[2], text]),
+    items.map(({ source }) => [source, `译文 ${source}`]));
+});
+
 test('unreadable responses stop after one split without submitting the backlog', async () => {
   const app = worker({ modelConfig: { apiKey: 'test-key' } });
   const items = Array.from('abcdefghijklm', letter => ({ ...item, source: `Row ${letter}` }));
-  app.setResponse(() => ({ content: [{ type: 'text', text: 'No JSON' }] }));
+  app.setResponse(() => messagesResponse([{ id: 'unmatched', text: '译文' }]));
   const { revision } = await app.state();
   const result = await app.send({ type: 'translate', items, revision }, tab);
   assert.equal(app.requests.length, 3);

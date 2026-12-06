@@ -88,9 +88,11 @@ function parseResult(body, items) {
   try { parsed = JSON.parse(text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')); }
   catch { return { error: 'INVALID_RESPONSE' }; }
   if (!Array.isArray(parsed?.translations) || !parsed.translations.length) return { error: 'INVALID_RESPONSE' };
+  const expectedIds = new Set(items.map(item => item.id));
   const byId = new Map();
   for (const row of parsed.translations) {
-    if (typeof row?.id !== 'string') continue;
+    // An unknown ID may indicate that all subsequent translations are shifted.
+    if (!expectedIds.has(row?.id)) return { error: 'INVALID_RESPONSE' };
     const valid = !byId.has(row.id) && typeof row.text === 'string' && row.text.length <= 3000;
     byId.set(row.id, valid ? row.text.trim() : null);
   }
