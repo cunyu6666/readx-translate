@@ -14,6 +14,8 @@ globalThis.READX_ERROR_TEXT = Object.freeze({
   NETWORK_ERROR: '无法连接翻译接口，请检查网络后重试。',
   RATE_LIMIT: '翻译请求太频繁，请稍后重试。',
   TIMEOUT: '翻译请求超时，请稍后重试。',
+  BATCH_TIMEOUT: '部分请求超时。可重试未完成的段落。',
+  TIMEOUT_DEFERRED: '接口超时后翻译已暂停，这些段落尚未发送。可点击重试继续。',
   INVALID_RESPONSE: '模型未返回可读取的译文。请在设置中检查连接，或更换模型后重试。',
   INVALID_TRANSLATION: '部分译文缺失或未能保留原文中的数字、占位符等内容。可重试未完成的段落。',
   TRUNCATED: '模型输出被截断，请重试。',

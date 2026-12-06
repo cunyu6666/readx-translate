@@ -6,6 +6,7 @@ const LEGACY_CONFIG_KEY = 'modelConfig';
 const CONFIG_KEY = 'providerSettings';
 const TERMS_VERSION = 'readx-web-2';
 const MAX_BATCH_ITEMS = 24;
+const REQUEST_TIMEOUT_MS = 25000; // Chrome may terminate a worker after a fetch waits 30 seconds for a response.
 const COMPATIBLE_OUTPUT_LIMIT = 4096;
 const batchBudgetFor = limit => Math.floor(limit * 0.75);
 let outputTokenLimit = providers.outputTokenLimit;
@@ -154,17 +155,20 @@ async function invoke(items, cfg, version, attempts) {
   while (true) {
     if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
     const maxTokens = outputTokenLimit;
-    const attempt = { items: items.length, estimatedOutput, maxTokens };
+    const attempt = { items: items.length, estimatedOutput, maxTokens, timeoutMs: REQUEST_TIMEOUT_MS };
+    const started = Date.now();
     attempts?.push(attempt);
     const controller = new AbortController();
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
     activeControllers.add(controller);
     try {
       const response = await fetch(endpoint, {
-        method: 'POST', redirect: 'error', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]),
+        method: 'POST', redirect: 'error', signal,
         ...providers.request(cfg, prompt, input, maxTokens)
       });
       if (Number.isInteger(response.status)) attempt.httpStatus = response.status;
       if (!response.ok) {
+        if (response.status === 408 || response.status === 504) throw new Error('TIMEOUT');
         if (maxTokens > COMPATIBLE_OUTPUT_LIMIT && await rejectsOutputLimit(response)) {
           attempt.reason = 'OUTPUT_LIMIT_REJECTED';
           if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
@@ -182,7 +186,10 @@ async function invoke(items, cfg, version, attempts) {
       }
       let body;
       try { body = await response.json(); }
-      catch { attempt.reason = 'INVALID_HTTP_JSON'; throw new Error('INVALID_RESPONSE'); }
+      catch {
+        if (signal.aborted) throw signal.reason;
+        attempt.reason = 'INVALID_HTTP_JSON'; throw new Error('INVALID_RESPONSE');
+      }
       const normalized = providers.response(cfg.provider, body);
       const parsed = parseResult(normalized, items);
       const usage = normalized?.usage || {};
@@ -195,17 +202,21 @@ async function invoke(items, cfg, version, attempts) {
       return { ...parsed, results: parsed.results ?? items.map(() => null),
         usage: { input_tokens: Number(usage.input_tokens) || 0, output_tokens: Number(usage.output_tokens) || 0 } };
     } catch (error) {
-      attempt.reason ||= publicError(error);
-      if (canRetry && error instanceof TypeError) {
+      const failure = signal.aborted ? signal.reason : error;
+      attempt.reason ||= publicError(failure);
+      if (canRetry && failure instanceof TypeError) {
         canRetry = false;
         await new Promise(resolve => setTimeout(resolve, 1000)); continue;
       }
-      throw error;
-    } finally { activeControllers.delete(controller); }
+      throw failure;
+    } finally {
+      attempt.elapsedMs = Date.now() - started;
+      activeControllers.delete(controller);
+    }
   }
 }
 function publicError(error) {
-  const known = new Set(['NOT_CONFIGURED','INVALID_ENDPOINT','API_PERMISSION_REQUIRED','AUTH_OR_NETWORK_BLOCKED','RATE_LIMIT','INVALID_RESPONSE','TRUNCATED','SETTINGS_CHANGED','DISABLED','CACHE_WRITE_FAILED']);
+  const known = new Set(['NOT_CONFIGURED','INVALID_ENDPOINT','API_PERMISSION_REQUIRED','AUTH_OR_NETWORK_BLOCKED','RATE_LIMIT','TIMEOUT','INVALID_RESPONSE','TRUNCATED','SETTINGS_CHANGED','DISABLED','CACHE_WRITE_FAILED']);
   return known.has(error?.message) || /^HTTP_\d{3}$/.test(error?.message || '') ? error.message : error?.name === 'TimeoutError' || error?.name === 'AbortError' ? 'TIMEOUT' : 'NETWORK_ERROR';
 }
 async function translateBatch(items, cfg, version, attempts) {
@@ -214,10 +225,18 @@ async function translateBatch(items, cfg, version, attempts) {
   if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
   const epoch = cacheEpoch;
   const options = { ...cfg, customDictionary };
-  const first = await invoke(items, options, version, attempts);
+  async function request(group) {
+    try { return await invoke(group, options, version, attempts); }
+    catch (error) {
+      if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
+      if (publicError(error) !== 'TIMEOUT') throw error;
+      return { error: 'TIMEOUT', results: group.map(() => null) };
+    }
+  }
+  const first = await request(items);
   const calls = [first];
   if (first.error && items.length > 1) {
-    // Split once. Stop the backlog if the model cannot produce a usable response for either half.
+    // Split once. If neither half can produce a usable response, stop this queue.
     const costs = items.map(item => estimateOutputTokens(item.source));
     const half = costs.reduce((sum, cost) => sum + cost, 0) / 2;
     let middle = 1;
@@ -225,21 +244,24 @@ async function translateBatch(items, cfg, version, attempts) {
     while (middle < costs.length - 1 && left + costs[middle] / 2 <= half) {
       left += costs[middle++];
     }
-    if (first.error === 'TRUNCATED' && version === settingsEpoch) {
+    if ((first.error === 'TRUNCATED' || first.error === 'TIMEOUT') && version === settingsEpoch) {
       batchTokenBudget = Math.min(batchTokenBudget, Math.ceil(half));
     }
-    calls.push(await invoke(items.slice(0, middle), options, version, attempts));
-    calls.push(await invoke(items.slice(middle), options, version, attempts));
+    calls.push(await request(items.slice(0, middle)));
+    calls.push(await request(items.slice(middle)));
   }
   if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
   const replies = calls.length === 1 ? calls : calls.slice(1);
-  const results = replies.flatMap(reply => reply.results);
-  if (epoch === cacheEpoch && results.some(Boolean)) {
+  const results = replies.flatMap(reply => reply.results.map(target => target ? { target } : {
+    target: null, error: reply.error === 'TIMEOUT' ? 'BATCH_TIMEOUT' : 'INVALID_TRANSLATION'
+  }));
+  if (epoch === cacheEpoch && results.some(row => row.target)) {
     const previous = new Map(cache);
     items.forEach((item, index) => {
-      if (!results[index]) return;
+      const { target } = results[index];
+      if (!target) return;
       const key = keyFor(item.source, item.context, cfg);
-      cache.delete(key); cache.set(key, results[index]);
+      cache.delete(key); cache.set(key, target);
     });
     try { await persist(); }
     catch { if (epoch === cacheEpoch) cache = previous; throw new Error('CACHE_WRITE_FAILED'); }
@@ -248,11 +270,13 @@ async function translateBatch(items, cfg, version, attempts) {
   const data = await chrome.storage.local.get({ modelUsage: { calls: 0, input: 0, output: 0 } });
   const usage = data.modelUsage;
   for (const call of calls) {
+    if (!call.usage) continue;
     usage.calls++;
     usage.input += call.usage.input_tokens;
     usage.output += call.usage.output_tokens;
   }
   await chrome.storage.local.set({ modelUsage: usage });
+  if (replies.every(reply => reply.error === 'TIMEOUT')) throw new Error('TIMEOUT');
   if (replies.every(reply => reply.error)) throw new Error(first.error);
   return results;
 }
@@ -296,16 +320,18 @@ function queueDrain() {
       }
       try {
         const items = group.map((job, index) => ({ id: String(index), source: job.item.source, context: job.item.context }));
-        const targets = await translateBatch(items, cfg, version, diagnostic.attempts);
+        const results = await translateBatch(items, cfg, version, diagnostic.attempts);
         if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
-        group.forEach((job, index) => job.resolve(targets[index]
-          ? { ...job.item, target: targets[index] }
-          : { ...job.item, target: null, error: 'INVALID_TRANSLATION', diagnostic }));
+        group.forEach((job, index) => job.resolve(results[index].target
+          ? { ...job.item, ...results[index] }
+          : { ...job.item, ...results[index], diagnostic }));
       } catch (error) {
         const code = version === settingsEpoch ? publicError(error) : 'SETTINGS_CHANGED';
         // Stop only this configuration's backlog; an old request cannot fail a fresh retry.
+        const attempted = new Set(group.map(job => job.key));
         for (const [key, job] of pending) if (job.version === version) {
-          job.resolve({ ...job.item, target: null, error: code, diagnostic }); pending.delete(key);
+          const error = code === 'TIMEOUT' && !attempted.has(key) ? 'TIMEOUT_DEFERRED' : code;
+          job.resolve({ ...job.item, target: null, error, diagnostic }); pending.delete(key);
         }
       }
       for (const job of group) pending.delete(job.key);

@@ -54,7 +54,9 @@
       } else {
         const error = row?.error || reply?.error || 'NETWORK_ERROR';
         const failure = row?.diagnostic ? { error, diagnostic: row.diagnostic } : { error };
-        if (error !== 'INVALID_TRANSLATION') stoppedBy ||= failure;
+        if (error !== 'INVALID_TRANSLATION' && error !== 'BATCH_TIMEOUT') {
+          stoppedBy ||= error === 'TIMEOUT' ? { ...failure, error: 'TIMEOUT_DEFERRED' } : failure;
+        }
         failed.set(job.key, failure); job.resolve(failure);
       }
       waiting.delete(job.key);
