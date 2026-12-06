@@ -5,6 +5,11 @@ const CACHE_KEY = 'translationCacheV2';
 const LEGACY_CONFIG_KEY = 'modelConfig';
 const CONFIG_KEY = 'providerSettings';
 const TERMS_VERSION = 'readx-web-2';
+const MAX_BATCH_ITEMS = 24;
+const COMPATIBLE_OUTPUT_LIMIT = 4096;
+const batchBudgetFor = limit => Math.floor(limit * 0.75);
+let outputTokenLimit = providers.outputTokenLimit;
+let batchTokenBudget = batchBudgetFor(outputTokenLimit);
 let cache = new Map();
 let pipeline = Promise.resolve();
 let persistChain = Promise.resolve();
@@ -28,6 +33,11 @@ function contextOK(value) { return typeof value === 'string' && /^(global|linear
 function eligible(text) {
   return typeof text === 'string' && text.length >= 2 && text.length <= 1500 && /\p{L}/u.test(text) &&
     !/^[\p{Script=Han}\p{P}\p{N}\p{Z}\s]+$/u.test(text) && !/https?:\/\/|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|\b(?:sk-|ghp_|github_pat_)[\w-]+|[A-Za-z0-9_-]{35,}/.test(text);
+}
+function estimateOutputTokens(source) {
+  // Leave room for each JSON row and use a higher estimate for non-ASCII text.
+  const nonAscii = source.match(/[^\x00-\x7f]/g)?.length ?? 0;
+  return 32 + Math.ceil((source.length - nonAscii) / 3) + nonAscii;
 }
 function persist() {
   let chars = 0;
@@ -81,44 +91,71 @@ function placeholders(text) {
   return (text.match(/\{\{[^{}]+\}\}|\$\{[^{}]+\}|\{[\w.:-]+\}|%(?:\d+\$)?[sdif]|%\([^)]+\)[sdif]/g) || []).sort();
 }
 function parseResult(body, items) {
-  if (body?.stop_reason === 'max_tokens') throw new Error('TRUNCATED');
-  if (!Array.isArray(body?.content)) throw new Error('INVALID_RESPONSE');
+  if (body?.stop_reason === 'max_tokens') return { error: 'TRUNCATED' };
+  if (!Array.isArray(body?.content)) return { error: 'INVALID_RESPONSE' };
   const text = body.content.filter(block => block?.type === 'text' && typeof block.text === 'string').map(block => block.text).join('\n').trim();
   let parsed;
   try { parsed = JSON.parse(text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```$/, '')); }
-  catch { throw new Error('INVALID_RESPONSE'); }
-  if (!Array.isArray(parsed?.translations) || parsed.translations.length !== items.length) throw new Error('INVALID_RESPONSE');
+  catch { return { error: 'INVALID_RESPONSE' }; }
+  if (!Array.isArray(parsed?.translations) || !parsed.translations.length) return { error: 'INVALID_RESPONSE' };
+  const expectedIds = new Set(items.map(item => item.id));
   const byId = new Map();
   for (const row of parsed.translations) {
-    if (typeof row?.id !== 'string' || byId.has(row.id) || typeof row.text !== 'string' || !row.text.trim() || row.text.length > 3000) throw new Error('INVALID_RESPONSE');
-    byId.set(row.id, row.text.trim());
+    // An unknown ID may indicate that all subsequent translations are shifted.
+    if (!expectedIds.has(row?.id)) return { error: 'INVALID_RESPONSE' };
+    const valid = !byId.has(row.id) && typeof row.text === 'string' && row.text.length <= 3000;
+    byId.set(row.id, valid ? row.text.trim() : null);
   }
-  return items.map(item => {
+  const numbers = value => (value.match(/\d+(?:[.,]\d+)*/g) || []).sort();
+  const results = items.map(item => {
     const translated = byId.get(item.id);
-    if (!translated || JSON.stringify(placeholders(item.source)) !== JSON.stringify(placeholders(translated))) throw new Error('INVALID_RESPONSE');
-    const numbers = value => (value.match(/\d+(?:[.,]\d+)*/g) || []).sort();
-    if (JSON.stringify(numbers(item.source)) !== JSON.stringify(numbers(translated))) throw new Error('INVALID_RESPONSE');
+    if (!translated || JSON.stringify(placeholders(item.source)) !== JSON.stringify(placeholders(translated)) ||
+        JSON.stringify(numbers(item.source)) !== JSON.stringify(numbers(translated))) return null;
     return translated;
   });
+  return { results };
+}
+async function rejectsOutputLimit(response) {
+  if (response.status !== 400 && response.status !== 422) return false;
+  const body = await response.json().catch(() => null);
+  const error = body?.error;
+  const message = error?.message || (typeof error === 'string' ? error : body?.message) || '';
+  const outputField = /\b(?:max[_ -]?(?:(?:completion|output)[_ -]?)?tokens|output tokens)\b/i;
+  const limitMessage = /\b(?:at most|less than|too high|too large|maximum|limit|range|exceeds?|exceeded)\b|>/i;
+  return outputField.test(`${error?.param || ''} ${message}`) && limitMessage.test(message);
 }
 async function invoke(items, cfg, version = settingsEpoch) {
   if (!cfg.apiKey) throw new Error('NOT_CONFIGURED');
   const endpoint = providers.resolveEndpoint(cfg.provider, cfg.endpoint);
   if (!await chrome.permissions.contains(providers.permission(endpoint))) throw new Error('API_PERMISSION_REQUIRED');
-  const terms = Object.fromEntries(Object.entries({ ...globalThis.READX_DICTIONARY, ...cfg.customDictionary }).filter(([term]) => items.some(item => item.source.toLowerCase().includes(term.toLowerCase()))).slice(0, 40));
-  const request = providers.request(cfg, prompt, JSON.stringify({ glossary: terms, items }));
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const sources = items.map(item => item.source.toLowerCase());
+  const terms = Object.fromEntries(Object.entries({ ...globalThis.READX_DICTIONARY, ...cfg.customDictionary })
+    .filter(([term]) => {
+      const match = term.toLowerCase();
+      return sources.some(source => source.includes(match));
+    }));
+  const input = JSON.stringify({ glossary: terms, items });
+  let canRetry = true;
+  while (true) {
     if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
+    const maxTokens = outputTokenLimit;
     const controller = new AbortController();
     activeControllers.add(controller);
     try {
       const response = await fetch(endpoint, {
         method: 'POST', redirect: 'error', signal: AbortSignal.any([controller.signal, AbortSignal.timeout(25000)]),
-        ...request
+        ...providers.request(cfg, prompt, input, maxTokens)
       });
       if (!response.ok) {
+        if (maxTokens > COMPATIBLE_OUTPUT_LIMIT && await rejectsOutputLimit(response)) {
+          if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
+          outputTokenLimit = COMPATIBLE_OUTPUT_LIMIT;
+          batchTokenBudget = Math.min(batchTokenBudget, batchBudgetFor(outputTokenLimit));
+          continue;
+        }
         const error = new Error(response.status === 401 || response.status === 403 ? 'AUTH_OR_NETWORK_BLOCKED' : response.status === 429 ? 'RATE_LIMIT' : `HTTP_${response.status}`);
-        if (attempt === 0 && (response.status === 429 || response.status >= 500)) {
+        if (canRetry && (response.status === 429 || response.status >= 500)) {
+          canRetry = false;
           await new Promise(resolve => setTimeout(resolve, 1000)); continue;
         }
         throw error;
@@ -126,11 +163,15 @@ async function invoke(items, cfg, version = settingsEpoch) {
       let body;
       try { body = await response.json(); } catch { throw new Error('INVALID_RESPONSE'); }
       const normalized = providers.response(cfg.provider, body);
-      const results = parseResult(normalized, items);
-      const usage = normalized.usage || {};
-      return { results, usage: { input_tokens: Number(usage.input_tokens) || 0, output_tokens: Number(usage.output_tokens) || 0 } };
+      const parsed = parseResult(normalized, items);
+      const usage = normalized?.usage || {};
+      return { ...parsed, results: parsed.results ?? items.map(() => null),
+        usage: { input_tokens: Number(usage.input_tokens) || 0, output_tokens: Number(usage.output_tokens) || 0 } };
     } catch (error) {
-      if (attempt === 0 && error instanceof TypeError) { await new Promise(resolve => setTimeout(resolve, 1000)); continue; }
+      if (canRetry && error instanceof TypeError) {
+        canRetry = false;
+        await new Promise(resolve => setTimeout(resolve, 1000)); continue;
+      }
       throw error;
     } finally { activeControllers.delete(controller); }
   }
@@ -144,26 +185,52 @@ async function translateBatch(items, cfg, version) {
   const { customDictionary = {} } = await chrome.storage.local.get(['customDictionary']);
   if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
   const epoch = cacheEpoch;
-  const result = await invoke(items, { ...cfg, customDictionary }, version);
+  const options = { ...cfg, customDictionary };
+  const first = await invoke(items, options, version);
+  const calls = [first];
+  if (first.error && items.length > 1) {
+    // Split once. Stop the backlog if the model cannot produce a usable response for either half.
+    const costs = items.map(item => estimateOutputTokens(item.source));
+    const half = costs.reduce((sum, cost) => sum + cost, 0) / 2;
+    let middle = 1;
+    let left = costs[0];
+    while (middle < costs.length - 1 && left + costs[middle] / 2 <= half) {
+      left += costs[middle++];
+    }
+    if (first.error === 'TRUNCATED' && version === settingsEpoch) {
+      batchTokenBudget = Math.min(batchTokenBudget, Math.ceil(half));
+    }
+    calls.push(await invoke(items.slice(0, middle), options, version));
+    calls.push(await invoke(items.slice(middle), options, version));
+  }
   if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
-  if (epoch === cacheEpoch) {
+  const replies = calls.length === 1 ? calls : calls.slice(1);
+  const results = replies.flatMap(reply => reply.results);
+  if (epoch === cacheEpoch && results.some(Boolean)) {
     const previous = new Map(cache);
     items.forEach((item, index) => {
+      if (!results[index]) return;
       const key = keyFor(item.source, item.context, cfg);
-      cache.delete(key); cache.set(key, result.results[index]);
+      cache.delete(key); cache.set(key, results[index]);
     });
     try { await persist(); }
     catch { if (epoch === cacheEpoch) cache = previous; throw new Error('CACHE_WRITE_FAILED'); }
   }
   // Usage is a cumulative token count only; no page content, API key or identity is logged.
   const data = await chrome.storage.local.get({ modelUsage: { calls: 0, input: 0, output: 0 } });
-  const old = data.modelUsage;
-  await chrome.storage.local.set({ modelUsage: { calls: old.calls + 1, input: old.input + result.usage.input_tokens, output: old.output + result.usage.output_tokens } });
-  return result.results;
+  const usage = data.modelUsage;
+  for (const call of calls) {
+    usage.calls++;
+    usage.input += call.usage.input_tokens;
+    usage.output += call.usage.output_tokens;
+  }
+  await chrome.storage.local.set({ modelUsage: usage });
+  if (replies.every(reply => reply.error)) throw new Error(first.error);
+  return results;
 }
 async function getTranslations(requestItems, cfg, version) {
   const jobs = requestItems.map(item => {
-    if (!eligible(item.source) || !contextOK(item.context)) return Promise.resolve({ source: item.source, context: item.context, target: null });
+    if (!eligible(item.source)) return Promise.resolve({ source: item.source, context: item.context, target: null });
     const key = keyFor(item.source, item.context, cfg);
     if (cache.has(key)) return Promise.resolve({ ...item, target: cache.get(key) });
     const queueKey = `${version}:${key}`;
@@ -184,17 +251,22 @@ function queueDrain() {
   pipeline = pipeline.catch(() => {}).then(async () => {
     while (pending.size) {
       const group = [];
-      let size = 0;
+      let tokens = 0;
       for (const [key, job] of pending) {
-        if (group.length >= 12 || size + job.item.source.length > 6500 || (group.length && job.version !== group[0].version)) break;
-        group.push({ key, ...job }); size += job.item.source.length;
+        const cost = estimateOutputTokens(job.item.source);
+        if (group.length && (group.length >= MAX_BATCH_ITEMS ||
+            tokens + cost > batchTokenBudget || job.version !== group[0].version)) break;
+        group.push({ key, ...job });
+        tokens += cost;
       }
       const version = group[0].version;
       try {
         const items = group.map((job, index) => ({ id: String(index), source: job.item.source, context: job.item.context }));
         const targets = await translateBatch(items, group[0].cfg, version);
         if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
-        group.forEach((job, index) => job.resolve({ ...job.item, target: targets[index] }));
+        group.forEach((job, index) => job.resolve(targets[index]
+          ? { ...job.item, target: targets[index] }
+          : { ...job.item, target: null, error: 'INVALID_TRANSLATION' }));
       } catch (error) {
         const code = version === settingsEpoch ? publicError(error) : 'SETTINGS_CHANGED';
         // Stop only this configuration's backlog; an old request cannot fail a fresh retry.
@@ -210,6 +282,8 @@ function queueDrain() {
 const activeControllers = new Set();
 function invalidateWork() {
   settingsEpoch++;
+  outputTokenLimit = providers.outputTokenLimit;
+  batchTokenBudget = batchBudgetFor(outputTokenLimit);
   for (const controller of activeControllers) controller.abort();
 }
 async function broadcast(message) {
@@ -308,6 +382,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
       }
       const result = await invoke([{ id: '0', source: 'Save changes', context: 'settings:control' }], cfg, version);
       if (version !== settingsEpoch) throw new Error('SETTINGS_CHANGED');
+      if (!result.results[0]) throw new Error(result.error || 'INVALID_RESPONSE');
       return { ok: true, translation: result.results[0] };
     }
     if (message.type === 'cache:clear') {
@@ -318,13 +393,17 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     }
     if (message.type === 'translate') {
       await configWrites;
-      if (!Array.isArray(message.items) || message.items.length > 24 || JSON.stringify(message.items).length > 16000) throw new Error('INVALID_RESPONSE');
+      const { items } = message;
+      if (!Array.isArray(items) || items.length > MAX_BATCH_ITEMS || items.some(item =>
+        typeof item?.source !== 'string' || item.source.length > 1500 || !contextOK(item.context))) {
+        throw new Error('INVALID_RESPONSE');
+      }
       const version = settingsEpoch;
       const cfg = await config();
       if (tabState.generation !== generation || version !== settingsEpoch || cfg.revision !== message.revision) {
         return { ok: false, error: 'SETTINGS_CHANGED' };
       }
-      return { items: await getTranslations(message.items, cfg, version) };
+      return { items: await getTranslations(items, cfg, version) };
     }
   }).then(respond).catch(error => respond({ ok: false, error: publicError(error) }));
   return true;

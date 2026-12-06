@@ -53,8 +53,13 @@
           if (batch) batch.success++;
           else if (pageStatus.state === 'empty') publish('done');
         } else if (error) {
-          if (batch) { batch.failed++; if (!batch.code || batch.code === 'OVERFLOW') batch.code = error; }
-          else if (!pageStatus.code) publish(hasTranslations() ? 'partial' : 'error', { code: error });
+          if (batch) {
+            batch.failed++;
+            if (!batch.code || batch.code === 'OVERFLOW' ||
+                (batch.code === 'INVALID_TRANSLATION' && error !== 'OVERFLOW')) batch.code = error;
+          } else if (!pageStatus.code) {
+            publish(hasTranslations() ? 'partial' : 'error', { code: error });
+          }
         }
       }
       if (batch) { batch.settled++; updateProgress(batch); }

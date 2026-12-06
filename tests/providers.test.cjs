@@ -10,6 +10,9 @@ const miniMaxOrigin = 'https://api.minimax.cn/*';
 const admin = { id: 'readx', url: 'chrome-extension://readx/popup.html' };
 const tab = { id: 'readx', frameId: 0, documentLifecycle: 'active', url: 'https://example.com/',
   tab: { id: 1 } };
+const messagesResponse = translations => ({ content: [
+  { type: 'text', text: JSON.stringify({ translations }) }
+], usage: { input_tokens: 3, output_tokens: 2 } });
 
 function worker(store = {}, grants = []) {
   const requests = [];
@@ -43,9 +46,12 @@ function worker(store = {}, grants = []) {
     return anthropic ? { content: [{ type: 'text', text: content }], usage: { input_tokens: 3, output_tokens: 2 } }
       : { choices: [{ message: { content }, finish_reason: 'stop' }], usage: { prompt_tokens: 3, completion_tokens: 2 } };
   };
+  let rejectRequest;
   ctx.fetch = async (url, init) => {
     const request = { ...init, url, body: JSON.parse(init.body) };
     requests.push(request);
+    const rejection = rejectRequest?.(request);
+    if (rejection) return { ok: false, status: rejection.status, json: async () => rejection.body };
     const json = await respondToFetch(request);
     return { ok: true, json: async () => json };
   };
@@ -58,6 +64,7 @@ function worker(store = {}, grants = []) {
   const state = () => send({ type: 'state:read' }, tab);
   return {
     permissions, send, state, requests, setResponse: respond => { respondToFetch = respond; },
+    setHTTPError: reject => { rejectRequest = reject; },
     save: config => send({ type: 'config:save', ...config }),
     async translate(revision) {
       return send({ type: 'translate', items: [item], revision: revision ?? (await state()).revision }, tab);
@@ -84,7 +91,7 @@ test('existing MiniMax credentials and default-model cache survive upgrading and
   assert.equal((await app.translate()).items[0].target, '示例');
   assert.equal(app.requests[0].url, 'https://api.openai.com/v1/chat/completions');
   assert.equal(app.requests[0].headers.Authorization, 'Bearer openai-key');
-  assert.equal(app.requests[0].body.max_completion_tokens, 4096);
+  assert.equal(app.requests[0].body.max_completion_tokens, 8192);
   assert.deepEqual(storage.modelUsage, { calls: 1, input: 3, output: 2 });
   assert.equal(storage.modelConfig, null);
   assert.deepEqual(await app.save({ provider: 'minimax', model: 'MiniMax-M3' }), { ok: true });
@@ -148,6 +155,212 @@ test('OpenAI-style truncated and malformed responses surface translation failure
   assert.equal((await app.translate()).items[0].error, 'INVALID_RESPONSE');
 });
 
+test('invalid rows stay untranslated while valid rows and later batches are cached', async () => {
+  const store = { modelConfig: { apiKey: 'test-key' } };
+  const app = worker(store);
+  app.setResponse(({ body }) => {
+    const { items } = JSON.parse(body.messages[0].content);
+    const rows = items.filter(({ source }) => source !== 'Missing row')
+      .map(({ id, source }) => ({ id, text: source === 'Found 12 results' ? '找到 21 条结果' : '译文' }));
+    const duplicate = items.find(({ source }) => source === 'Duplicate row');
+    if (duplicate) rows.push({ id: duplicate.id, text: '第二条译文' });
+    return messagesResponse(rows.reverse());
+  });
+
+  const timers = [];
+  const ctx = vm.createContext({
+    setTimeout: callback => timers.push(callback),
+    clearTimeout() {},
+    chrome: { runtime: { sendMessage: message => app.send(message, tab) } }
+  });
+  vm.runInContext(loadSource('engine.js'), ctx);
+  const engine = ctx.READX_ENGINE;
+  engine.start((await app.state()).revision);
+  const sources = ['Valid row', 'Found 12 results', 'Hello {name}', 'Missing row', 'Duplicate row',
+    ...Array.from('abcdefghijklmnopqrst', letter => `Another row ${letter}`)];
+  const pending = sources.map(source => engine.translate(source, item.context));
+  while (timers.length) await timers.shift()();
+  const results = structuredClone(await Promise.all(pending));
+  assert.deepEqual(results[0], { target: '译文' });
+  assert.deepEqual(results.slice(1, 5), Array.from({ length: 4 }, () => ({ error: 'INVALID_TRANSLATION' })));
+  assert.deepEqual(results.at(-1), { target: '译文' });
+  assert.equal(app.requests.length, 2);
+  assert.deepEqual(store.translationCacheV2.map(([key]) => JSON.parse(key)[2]), [sources[0], ...sources.slice(5)]);
+
+  engine.stop();
+  engine.start((await app.state()).revision);
+  app.setResponse(() => messagesResponse([{ id: '0', text: '找到 12 条结果' }]));
+  const retried = engine.translate(sources[1], item.context);
+  await timers.shift()();
+  assert.equal((await retried).target, '找到 12 条结果');
+  assert.equal(app.requests.length, 3);
+});
+
+test('truncated and malformed batches split once and retain a readable half', async () => {
+  for (const stopReason of ['max_tokens', 'end_turn']) {
+    const store = { modelConfig: { apiKey: 'test-key' } };
+    const app = worker(store);
+    const items = ['One', 'Two', 'Three', 'Four'].map(source => ({ ...item, source }));
+    const sizes = [];
+    app.setResponse(({ body }) => {
+      const { items } = JSON.parse(body.messages[0].content);
+      sizes.push(items.length);
+      if (items.length === 4 || items[0].source === 'Three') {
+        return { stop_reason: stopReason, content: [{ type: 'text', text: '{"translations":' }],
+          usage: { input_tokens: 3, output_tokens: 2 } };
+      }
+      return messagesResponse(items.map(({ id, source }) => ({ id, text: `译文 ${source}` })));
+    });
+    const { revision } = await app.state();
+    const result = await app.send({ type: 'translate', items, revision }, tab);
+    assert.deepEqual(sizes, [4, 2, 2]);
+    assert.deepEqual(result.items.map(row => row.target), ['译文 One', '译文 Two', null, null]);
+    assert.equal(result.items[2].error, 'INVALID_TRANSLATION');
+    assert.equal(store.translationCacheV2.length, 2);
+    assert.deepEqual(store.modelUsage, { calls: 3, input: 9, output: 6 });
+  }
+});
+
+test('shifted response IDs trigger batch recovery instead of caching mismatched translations', async () => {
+  const store = { modelConfig: { apiKey: 'test-key' } };
+  const app = worker(store);
+  const items = ['Title', 'Subtitle', 'Caption', 'Label'].map(source => ({ ...item, source }));
+  app.setResponse(({ body }) => {
+    const { items: requested } = JSON.parse(body.messages[0].content);
+    return messagesResponse(requested.map(({ id, source }) => ({
+      id: requested.length === items.length ? String(Number(id) + 1) : id,
+      text: `译文 ${source}`
+    })));
+  });
+  const { revision } = await app.state();
+  const result = await app.send({ type: 'translate', items, revision }, tab);
+  assert.equal(app.requests.length, 3);
+  assert.deepEqual(result.items.map(row => row.target), items.map(({ source }) => `译文 ${source}`));
+  assert.deepEqual(store.translationCacheV2.map(([key, text]) => [JSON.parse(key)[2], text]),
+    items.map(({ source }) => [source, `译文 ${source}`]));
+});
+
+test('unreadable responses stop after one split without submitting the backlog', async () => {
+  const app = worker({ modelConfig: { apiKey: 'test-key' } });
+  const items = Array.from('abcdefghijklmnopqrstuvwx', letter => ({
+    ...item, source: `Row ${letter}: ${'Example text. '.repeat(60)}`
+  }));
+  app.setResponse(() => messagesResponse([{ id: 'unmatched', text: '译文' }]));
+  const { revision } = await app.state();
+  const result = await app.send({ type: 'translate', items, revision }, tab);
+  assert.equal(app.requests.length, 3);
+  assert.ok(JSON.parse(app.requests[0].body.messages[0].content).items.length < items.length);
+  assert.deepEqual(result.items, items.map(row => ({ ...row, target: null, error: 'INVALID_RESPONSE' })));
+  assert.equal((await app.send({ type: 'config:read' })).count, 0);
+
+  app.setResponse(() => null);
+  assert.equal((await app.translate()).items[0].error, 'INVALID_RESPONSE');
+
+  app.setResponse(() => messagesResponse([{ id: '0', text: '保存更改 42' }]));
+  const check = await app.send({ type: 'model:check', provider: 'minimax', model: 'MiniMax-M3',
+    endpoint: 'https://api.minimax.cn/anthropic/v1/messages' });
+  assert.deepEqual(check, { ok: false, error: 'INVALID_RESPONSE' });
+});
+
+test('model batches use an estimated output budget instead of an input character limit', async () => {
+  const app = worker({ modelConfig: { apiKey: 'test-key' } });
+  const { revision } = await app.state();
+  const translate = source => app.send({
+    type: 'translate', revision,
+    items: Array.from('abcdefghijklmnopqrst', letter => ({ ...item, source: `${letter}: ${source}` }))
+  }, tab);
+  const english = await translate('English sentence. '.repeat(70));
+  assert.ok(english.items.every(row => row.target === '示例'));
+  const requestItems = ({ body }) => JSON.parse(body.messages[0].content).items;
+  const englishBatches = app.requests.map(requestItems);
+  assert.equal(englishBatches.flat().length, 20);
+  assert.ok(englishBatches[0].reduce((sum, { source }) => sum + source.length, 0) > 6500);
+
+  // Similar character counts can have different estimated output costs.
+  const japanese = await translate('これはテスト用の文章です。'.repeat(90));
+  assert.ok(japanese.items.every(row => row.target === '示例'));
+  const japaneseBatches = app.requests.slice(englishBatches.length).map(requestItems);
+  assert.ok(japaneseBatches[0].length < englishBatches[0].length);
+});
+
+test('short labels share a larger batch and truncation shrinks later requests', async () => {
+  const app = worker({ modelConfig: { apiKey: 'test-key' } });
+  const sizes = [];
+  app.setResponse(({ body }) => {
+    const { items } = JSON.parse(body.messages[0].content);
+    sizes.push(items.length);
+    if (items.length > 12) return { stop_reason: 'max_tokens' };
+    return messagesResponse(items.map(({ id }) => ({ id, text: '标签' })));
+  });
+  const { revision } = await app.state();
+  for (const prefix of ['Title', 'Label']) {
+    const items = Array.from('abcdefghijklmnopqrstuvwx', letter => ({ ...item, source: `${prefix} ${letter}` }));
+    const result = await app.send({ type: 'translate', items, revision }, tab);
+    assert.ok(result.items.every(row => row.target === '标签'));
+  }
+  assert.deepEqual(sizes, [24, 12, 12, 12, 12]);
+
+  await app.save({ provider: 'minimax', model: 'another-model', apiKey: 'test-key' });
+  const current = await app.state();
+  const items = Array.from('abcdefghijklmnopqrstuvwx', letter => ({ ...item, source: `Other ${letter}` }));
+  await app.send({ type: 'translate', items, revision: current.revision }, tab);
+  assert.deepEqual(sizes.slice(-3), [24, 12, 12]);
+});
+
+test('larger batches include all matching custom glossary entries', async () => {
+  const items = [];
+  const matchedTerms = {};
+  for (const letter of 'abcdefghijklmnopqrstuv') {
+    const terms = [`ReadX ${letter} alpha`, `ReadX ${letter} beta`];
+    for (const term of terms) matchedTerms[term] = `术语 ${term}`;
+    items.push({ ...item, source: `Compare ${terms.join(' and ')}` });
+  }
+  const app = worker({ modelConfig: { apiKey: 'test-key' },
+    customDictionary: { ...matchedTerms, Unused: '无关词条' } });
+  const { revision } = await app.state();
+  const result = await app.send({ type: 'translate', items, revision }, tab);
+  assert.ok(result.items.every(row => row.target === '示例'));
+  assert.equal(app.requests.length, 1);
+  const { glossary } = JSON.parse(app.requests[0].body.messages[0].content);
+  assert.deepEqual(glossary, matchedTerms);
+});
+
+test('a provider rejecting the higher output limit falls back for the active model', async () => {
+  const app = worker({}, ['https://api.openai.com/*']);
+  await app.save({ provider: 'openai', model: 'limited-model', apiKey: 'test-key' });
+  app.setHTTPError(({ body }) => {
+    if (body.model === 'limited-model' && body.max_completion_tokens > 4096) {
+      return { status: 400, body: {
+        error: { param: 'max_completion_tokens', message: 'Expected a value less than or equal to 4096.' }
+      } };
+    }
+  });
+  assert.equal((await app.translate()).items[0].target, '示例');
+  assert.deepEqual(app.requests.map(({ body }) => body.max_completion_tokens), [8192, 4096]);
+  assert.deepEqual(app.requests[0].body.messages, app.requests[1].body.messages);
+
+  const { revision } = await app.state();
+  const items = Array.from('abcdefghijklmnopqrst', letter => ({
+    ...item, source: `Row ${letter} ${'English sentence. '.repeat(70)}`
+  }));
+  const result = await app.send({ type: 'translate', items, revision }, tab);
+  assert.ok(result.items.every(row => row.target === '示例'));
+  const later = app.requests.slice(2);
+  assert.ok(later.every(({ body }) => body.max_completion_tokens === 4096));
+  assert.ok(JSON.parse(later[0].body.messages.at(-1).content).items.length < 8);
+
+  await app.save({ provider: 'openai', model: 'wide-model' });
+  assert.equal((await app.translate()).items[0].target, '示例');
+  assert.equal(app.requests.at(-1).body.max_completion_tokens, 8192);
+});
+
+test('unrelated bad requests do not lower the output limit or retry', async () => {
+  const app = worker({ modelConfig: { apiKey: 'test-key' } });
+  app.setHTTPError(() => ({ status: 400, body: { error: { message: 'Unknown model.' } } }));
+  assert.equal((await app.translate()).items[0].error, 'HTTP_400');
+  assert.deepEqual(app.requests.map(({ body }) => body.max_tokens), [8192]);
+});
+
 test('switching providers aborts an active batch and leaves the new batch intact', async () => {
   const app = worker({ modelConfig: { apiKey: 'minimax-key' } }, ['https://api.openai.com/*']);
   const started = Promise.withResolvers();
@@ -181,6 +394,7 @@ test('each built-in preset translates through its declared protocol and options'
     assert.equal(request.body.model, preset.model);
     assert.equal(request.body.stream, false);
     assert.equal(Boolean(request.body.system), preset.format === 'messages');
+    assert.equal(request.body[preset.tokenLimit || 'max_tokens'], 8192);
     for (const [key, value] of Object.entries(preset.options || {})) {
       assert.equal(JSON.stringify(request.body[key]), JSON.stringify(value));
     }
