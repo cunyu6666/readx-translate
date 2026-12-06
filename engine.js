@@ -53,13 +53,14 @@
         cache.set(job.key, row.target); job.resolve({ target: row.target });
       } else {
         const error = row?.error || reply?.error || 'NETWORK_ERROR';
-        if (error !== 'INVALID_TRANSLATION') stoppedBy ||= error;
-        failed.set(job.key, error); job.resolve({ error });
+        const failure = row?.diagnostic ? { error, diagnostic: row.diagnostic } : { error };
+        if (error !== 'INVALID_TRANSLATION') stoppedBy ||= failure;
+        failed.set(job.key, failure); job.resolve(failure);
       }
       waiting.delete(job.key);
     }
     if (stoppedBy) {
-      for (const [key, job] of waiting) { failed.set(key, stoppedBy); job.resolve({ error: stoppedBy }); }
+      for (const [key, job] of waiting) { failed.set(key, stoppedBy); job.resolve(stoppedBy); }
       waiting.clear();
     } else if (waiting.size) schedule();
   }
@@ -67,7 +68,7 @@
     if (paused || !eligible(source)) return Promise.resolve({});
     const key = keyFor(source, context);
     if (cache.has(key)) return Promise.resolve({ target: cache.get(key) });
-    if (failed.has(key) || stoppedBy) return Promise.resolve({ error: failed.get(key) || stoppedBy });
+    if (failed.has(key) || stoppedBy) return Promise.resolve(failed.get(key) || stoppedBy);
     if (waiting.has(key)) return waiting.get(key).promise;
     if (waiting.size >= 600) return Promise.resolve({ error: 'OVERFLOW' });
     let resolve;
@@ -94,12 +95,15 @@
       // A DOM segment is committed only if every eligible chunk has settled successfully.
       const results = await Promise.all(partsFor(source).map(async part => {
         const core = part.trim();
-        const { target, error } = await enqueue(core, context);
-        return { text: target ? part.replace(core, () => target) : part, error, translated: Boolean(target) };
+        const result = await enqueue(core, context);
+        return { ...result, text: result.target ? part.replace(core, () => result.target) : part };
       }));
-      const error = results.find(result => result.error)?.error;
-      if (error) return { error };
-      return results.some(result => result.translated) ? { target: results.map(result => result.text).join('') } : {};
+      const failure = results.find(result => result.error);
+      if (failure) {
+        const { error, diagnostic } = failure;
+        return { error, diagnostic };
+      }
+      return results.some(result => result.target) ? { target: results.map(result => result.text).join('') } : {};
     }
   };
 })();
