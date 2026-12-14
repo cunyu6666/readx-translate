@@ -38,8 +38,8 @@ function keyFor(source, context, cfg) {
   return JSON.stringify(key);
 }
 function contextOK(value) { return typeof value === 'string' && /^(global|linear|workspace|security|review|wiki|customize|automations|settings|sessions):(page|dialog|navigation|control)$/.test(value); }
-const traditionalMarkers = /[簡體語譯為開啟頁麼點擊標籤關閉關設置檢查連線儲存配置服務商模型密鑰緩存輸入輸出內容對話介面產品資料權限當前預設變數錯誤失敗重試網絡問題項目臺灣後發現與時間會員檔案選擇刪除幫助關於]/;
-const simplifiedMarkers = /[简体语译为开启页么点击标签关闭关设置检查连接保存配置服务商模型密钥缓存输入输出内容对话界面产品数据权限当前默认变量错误失败重试网络问题项目台湾后发现与时间会员档案选择删除帮助关于]/;
+const traditionalMarkers = /[簡體語譯為開啟頁麼點擊標籤關閉關設檢連線儲務鑰緩輸內對話產資權當預變數錯誤敗試網絡問題項臺灣後發現與時間會檔選擇刪幫關於]/;
+const simplifiedMarkers = /[简体语译为开启页么点击标签关闭关设检连线储务钥缓输内对话产资权当预变数错误败试网络问题项台湾后发现与时间会档选择删帮关]/;
 const englishWords = new Set(['a','an','and','are','as','at','back','be','by','cancel','check','clear','click','close','create','delete','edit','for','from','help','home','in','is','learn','loading','more','new','next','no','of','on','open','or','previous','save','search','settings','submit','the','to','with','yes']);
 function looksEnglish(text) {
   if (/[^\x00-\x7F]/.test(text)) return false;

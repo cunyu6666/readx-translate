@@ -145,8 +145,13 @@ test('language filtering does not skip French or Simplified Chinese sources', as
   const translate = source => app.send({ type: 'translate',
     items: [{ source, context: item.context }], revision }, tab);
 
+  assert.equal((await translate('配置')).items[0].target, null);
+  assert.equal(app.requests.length, 0);
+
   await app.send({ type: 'preferences:save', targetLanguage: 'zh-TW' });
   assert.equal((await translate('关闭')).items[0].target, '示例');
+  assert.equal(app.requests.length, 1);
+  assert.equal((await translate('配置')).items[0].target, null);
   assert.equal(app.requests.length, 1);
   assert.equal((await translate('Search results')).items[0].target, '示例');
   assert.equal(app.requests.length, 2);
