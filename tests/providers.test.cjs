@@ -147,24 +147,28 @@ test('language filtering does not skip French or Simplified Chinese sources', as
 
   assert.equal((await translate('配置')).items[0].target, null);
   assert.equal(app.requests.length, 0);
+  assert.equal((await translate('成員')).items[0].target, '示例');
+  assert.equal(app.requests.length, 1);
 
   await app.send({ type: 'preferences:save', targetLanguage: 'zh-TW' });
   assert.equal((await translate('关闭')).items[0].target, '示例');
-  assert.equal(app.requests.length, 1);
-  assert.equal((await translate('配置')).items[0].target, null);
-  assert.equal(app.requests.length, 1);
-  assert.equal((await translate('Search results')).items[0].target, '示例');
   assert.equal(app.requests.length, 2);
+  assert.equal((await translate('默认')).items[0].target, '示例');
+  assert.equal(app.requests.length, 3);
+  assert.equal((await translate('配置')).items[0].target, null);
+  assert.equal(app.requests.length, 3);
+  assert.equal((await translate('Search results')).items[0].target, '示例');
+  assert.equal(app.requests.length, 4);
   const traditionalInput = JSON.parse(app.requests.at(-1).body.messages.at(-1).content);
   assert.deepEqual(traditionalInput.glossary, {});
 
   await app.send({ type: 'preferences:save', targetLanguage: 'en' });
   assert.equal((await translate('Recherche')).items[0].target, '示例');
-  assert.equal(app.requests.length, 3);
+  assert.equal(app.requests.length, 5);
   assert.equal((await translate('Search')).items[0].target, null);
   assert.equal((await translate('Account')).items[0].target, null);
   assert.equal((await translate('You don’t have access')).items[0].target, null);
-  assert.equal(app.requests.length, 3);
+  assert.equal(app.requests.length, 5);
 });
 
 test('Anthropic and MiniMax use different authentication, with a shared Messages response parser', async () => {

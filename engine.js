@@ -13,8 +13,8 @@
   let busy = false;
   let stoppedBy = null;
   function keyFor(source, context) { return JSON.stringify(['readx', context, source, targetLanguage, 'readx-web-3']); }
-  const traditionalMarkers = /[簡體語譯為開啟頁麼點擊標籤關閉關設檢連線儲務鑰緩輸內對話產資權當預變數錯誤敗試網絡問題項臺灣後發現與時間會檔選擇刪幫關於]/;
-  const simplifiedMarkers = /[简体语译为开启页么点击标签关闭关设检连线储务钥缓输内对话产资权当预变数错误败试网络问题项台湾后发现与时间会档选择删帮关]/;
+  const traditionalMarkers = /[簡體語譯為開啟頁麼點擊標籤關閉關設檢連線儲務鑰緩輸內對話產資權當預變數錯誤敗試網絡問題項臺灣後發現與時間會員檔選擇刪幫關於]/;
+  const simplifiedMarkers = /[简体语译为开启页么点击标签关闭关设检连线储务钥缓输内对话产资权当预变数错误败试网络问题项台湾后发现与时间会认档选择删帮关]/;
   const englishWords = new Set(['a','an','and','are','as','at','back','be','by','cancel','check','clear','click','close','create','delete','edit','for','from','help','home','in','is','learn','loading','more','new','next','no','of','on','open','or','previous','save','search','settings','submit','the','to','with','yes','account','access','have','you','your','dont','cant','wont','isnt','arent','doesnt','didnt','couldnt','shouldnt','wouldnt','im','ive','ill','youre','youll','youve','weve','its','thats','theres','heres','whats','lets']);
   function looksEnglish(text) {
     const normalized = text.replace(/[’‘]/g, "'").replace(/[“”]/g, '"');
