@@ -45,7 +45,8 @@ function looksEnglish(text) {
   const normalized = text.replace(/[’‘]/g, "'").replace(/[“”]/g, '"');
   if (/[^\x00-\x7F]/.test(normalized)) return false;
   const words = normalized.toLowerCase().replace(/([a-z])'([a-z])/g, '$1$2').match(/[a-z]+/g) || [];
-  return words.length > 0 && words.some(word => englishWords.has(word));
+  const matches = words.filter(word => englishWords.has(word)).length;
+  return words.length === 1 ? matches === 1 : matches >= 2;
 }
 function eligible(text, targetLanguage = DEFAULT_TARGET_LANGUAGE) {
   if (typeof text !== 'string' || text.length < 2 || text.length > 1500 || !/\p{L}/u.test(text) ||

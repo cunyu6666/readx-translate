@@ -165,10 +165,14 @@ test('language filtering does not skip French or Simplified Chinese sources', as
   await app.send({ type: 'preferences:save', targetLanguage: 'en' });
   assert.equal((await translate('Recherche')).items[0].target, '示例');
   assert.equal(app.requests.length, 5);
+  assert.equal((await translate('Im Warenkorb')).items[0].target, '示例');
+  assert.equal(app.requests.length, 6);
+  assert.equal((await translate('Accedi al tuo account')).items[0].target, '示例');
+  assert.equal(app.requests.length, 7);
   assert.equal((await translate('Search')).items[0].target, null);
   assert.equal((await translate('Account')).items[0].target, null);
   assert.equal((await translate('You don’t have access')).items[0].target, null);
-  assert.equal(app.requests.length, 5);
+  assert.equal(app.requests.length, 7);
 });
 
 test('Anthropic and MiniMax use different authentication, with a shared Messages response parser', async () => {
