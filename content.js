@@ -361,7 +361,7 @@
           if (typeof target === 'string' && source.trim() && target.trim()) dictionary.set(source.trim().replace(/\s+/g, ' '), target.trim());
         }
         enabled = true;
-        engine.start(settings.revision);
+        engine.start(settings.revision, settings.targetLanguage || 'zh-CN');
         observer.observe(document.body, { subtree: true, childList: true, characterData: true, attributes: true, attributeFilter: attributes });
         walk(document.body);
         updateProgress(batch, true);
@@ -405,6 +405,16 @@
     lastRoute = route(); sourceToken = newSource();
     if (activated) start('route');
   }
+  async function autoStart() {
+    if (activated) return;
+    let settings;
+    try { settings = await chrome.runtime.sendMessage({ type: 'state:read' }); }
+    catch { return; }
+    if (!settings?.enabled || !settings.configured || activated) return;
+    syncRoute();
+    activated = true;
+    start('auto');
+  }
   chrome.runtime.onMessage.addListener((message, _sender, respond) => {
     if (message?.type === 'page:status') {
       respond({ current: route() === lastRoute && message.sequence === pageStatus.sequence });
@@ -414,7 +424,23 @@
       respond({ valid: route() === lastRoute && message.source === sourceToken });
       return;
     }
-    if (message?.type === 'page:toggle') {
+    if (message?.type === 'page:enable') {
+      if (!activated) {
+        syncRoute();
+        activated = true;
+        start('auto');
+      }
+      respond({ ok: true });
+    } else if (message?.type === 'page:disable') {
+      if (activated) {
+        activated = false;
+        stop({ original: true });
+        hideToast();
+        dismissed = false;
+        publish('restored');
+      }
+      respond({ ok: true });
+    } else if (message?.type === 'page:toggle') {
       if (activated) {
         const working = pageStatus.state === 'working';
         activated = false; stop({ original: true });
@@ -449,4 +475,6 @@
     sourceToken = newSource();
     pageStatus = { state: 'idle', sequence: pageStatus.sequence + 1 };
   });
+  window.addEventListener('pageshow', () => { autoStart(); });
+  autoStart();
 })();

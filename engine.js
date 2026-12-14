@@ -8,13 +8,17 @@
   let paused = true;
   let generation = 0;
   let revision;
+  let targetLanguage = 'zh-CN';
   let timer = null;
   let busy = false;
   let stoppedBy = null;
-  function keyFor(source, context) { return JSON.stringify(['readx', context, source, 'zh-CN', 'readx-web-2']); }
+  function keyFor(source, context) { return JSON.stringify(['readx', context, source, targetLanguage, 'readx-web-3']); }
   function eligible(text) {
-    return text.length >= 2 && /\p{L}/u.test(text) &&
-      !/^[\p{Script=Han}\p{P}\p{N}\p{Z}\s]+$/u.test(text) && !/https?:\/\/|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|\b(?:sk-|ghp_|github_pat_)[\w-]+|[A-Za-z0-9_-]{35,}/.test(text);
+    if (text.length < 2 || !/\p{L}/u.test(text) ||
+        /https?:\/\/|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|\b(?:sk-|ghp_|github_pat_)[\w-]+|[A-Za-z0-9_-]{35,}/.test(text)) return false;
+    if (targetLanguage.startsWith('zh')) return !/^[\p{Script=Han}\p{P}\p{N}\p{Z}\s]+$/u.test(text);
+    if (targetLanguage === 'en') return !/^[\p{Script=Latin}\p{P}\p{N}\p{Z}\s]+$/u.test(text);
+    return true;
   }
   function partsFor(source) {
     const parts = [];
@@ -79,9 +83,10 @@
   }
   globalThis.READX_ENGINE = {
     eligible(source) { return partsFor(source).some(part => eligible(part.trim())); },
-    start(nextRevision) {
-      if (revision !== nextRevision) cache.clear();
+    start(nextRevision, nextLanguage = 'zh-CN') {
+      if (revision !== nextRevision || targetLanguage !== nextLanguage) cache.clear();
       revision = nextRevision;
+      targetLanguage = nextLanguage;
       paused = false;
     },
     clearMemory() { cache.clear(); },

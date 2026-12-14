@@ -86,7 +86,7 @@ async function pageEngine(app) {
 
 test('existing MiniMax credentials and default-model cache survive upgrading and switching back', async () => {
   const legacy = { endpoint: 'https://api.minimax.cn/anthropic', model: 'MiniMax-M3', apiKey: 'old-key' };
-  const cached = JSON.stringify(['readx', item.context, item.source, 'zh-CN', 'readx-web-2']);
+  const cached = JSON.stringify(['readx', item.context, item.source, 'zh-CN', 'readx-web-3']);
   const storage = { modelConfig: legacy, translationCacheV2: [[cached, '旧译文']] };
   const app = worker(storage, ['https://api.openai.com/*']);
   const read = await app.send({ type: 'config:read' });
@@ -110,6 +110,33 @@ test('existing MiniMax credentials and default-model cache survive upgrading and
   assert.equal((await app.translate()).items[0].target, '旧译文');
   assert.equal(app.requests.length, 1);
   assert.equal(storage.providerSettings.profiles.minimax.apiKey, 'old-key');
+});
+
+test('target language is configurable, prompted explicitly, and separated in cache', async () => {
+  const store = { modelConfig: { apiKey: 'test-key' } };
+  const app = worker(store);
+  let read = await app.send({ type: 'config:read' });
+  assert.equal(read.targetLanguage, 'zh-CN');
+  assert.equal(read.enabled, false);
+
+  await app.translate();
+  assert.match(app.requests[0].body.system, /natural Simplified Chinese/);
+  assert.match(app.requests[0].body.system, /Never output Traditional Chinese variants/);
+
+  assert.deepEqual(await app.send({ type: 'preferences:save', targetLanguage: 'invalid' }), { ok: true });
+  read = await app.send({ type: 'config:read' });
+  assert.equal(read.targetLanguage, 'zh-CN');
+
+  assert.deepEqual(await app.send({ type: 'preferences:save', targetLanguage: 'zh-TW' }), { ok: true });
+  read = await app.send({ type: 'config:read' });
+  assert.equal(read.targetLanguage, 'zh-TW');
+  await app.translate();
+  assert.match(app.requests[1].body.system, /natural Traditional Chinese/);
+  assert.match(app.requests[1].body.system, /Never output Simplified Chinese variants/);
+  assert.deepEqual(store.translationCacheV2.map(([key]) => JSON.parse(key)[3]), ['zh-CN', 'zh-TW']);
+  const state = await app.state();
+  assert.equal(state.enabled, false);
+  assert.equal(state.targetLanguage, 'zh-TW');
 });
 
 test('Anthropic and MiniMax use different authentication, with a shared Messages response parser', async () => {

@@ -32,6 +32,7 @@ function page({ failure, clipboard = true } = {}) {
   const requests = [];
   const elements = [];
   const copied = [];
+  const starts = [];
   let revision = 'first';
   let onMessage;
   let finished;
@@ -57,7 +58,7 @@ function page({ failure, clipboard = true } = {}) {
     READX_ERROR_MESSAGE: code => code,
     READX_ENGINE: {
       eligible: source => /[a-z]/i.test(source),
-      start() {}, stop() {}, clearMemory() {},
+      start: (...args) => starts.push(args), stop() {}, clearMemory() {},
       translate: async source => {
         requests.push({ revision, source });
         if (failure) return failure;
@@ -65,10 +66,10 @@ function page({ failure, clipboard = true } = {}) {
       }
     },
     chrome: { runtime: {
-      getManifest: () => ({ version: '2.1.0' }),
+      getManifest: () => ({ version: '2.2.0' }),
       onMessage: { addListener: handler => { onMessage = handler; } },
       sendMessage: async message => {
-        if (message.type === 'state:read') return { configured: true, revision };
+        if (message.type === 'state:read') return { configured: true, revision, enabled: false, targetLanguage: 'zh-CN' };
         if (message.type === 'status:report' && ['done', 'error'].includes(message.state)) finished?.(message);
       }
     } }
@@ -81,13 +82,25 @@ function page({ failure, clipboard = true } = {}) {
     return done;
   }
   return {
-    text, paragraph, requests, elements, copied, send, run,
+    text, paragraph, requests, elements, copied, starts, send, run,
     changeProvider() {
       revision = 'second';
       send({ type: 'page:invalidate', clearCache: true, before: Date.now() + 1 });
     }
   };
 }
+
+test('global enable translates the page and disable restores it', async () => {
+  const app = page();
+  await app.run({ type: 'page:enable' });
+  assert.equal(app.text.nodeValue, '旧译文');
+  assert.equal(app.paragraph.getAttribute('title'), '旧译文');
+  assert.deepEqual(app.starts[0], ['first', 'zh-CN']);
+
+  app.send({ type: 'page:disable' });
+  assert.equal(app.text.nodeValue, 'Hello world');
+  assert.equal(app.paragraph.getAttribute('title'), 'Read more');
+});
 
 test('retry translates text and attributes again after a provider change', async () => {
   const app = page();

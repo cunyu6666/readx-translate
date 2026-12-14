@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "ReadX",
-  "version": "2.1.0",
-  "description": "点击一次，将当前网页翻译为简体中文；再次点击恢复原文。",
+  "version": "2.2.0",
+  "description": "点击一次开启网页翻译，新页面自动翻译；再次点击关闭并恢复原文。",
   "permissions": [
     "storage", "unlimitedStorage", "activeTab", "scripting", "contextMenus"
   ],
@@ -14,6 +14,13 @@
   "background": {
     "service_worker": "background.js"
   },
+  "content_scripts": [
+    {
+      "matches": ["http://*/*", "https://*/*"],
+      "js": ["dictionary.js", "engine.js", "content.js"],
+      "run_at": "document_idle"
+    }
+  ],
   "host_permissions": [
     "https://api.minimax.cn/*"
   ],
