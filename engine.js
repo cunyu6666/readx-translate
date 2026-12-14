@@ -13,11 +13,22 @@
   let busy = false;
   let stoppedBy = null;
   function keyFor(source, context) { return JSON.stringify(['readx', context, source, targetLanguage, 'readx-web-3']); }
+  const traditionalMarkers = /[簡體語譯為開啟頁麼點擊標籤關閉關設置檢查連線儲存配置服務商模型密鑰緩存輸入輸出內容對話介面產品資料權限當前預設變數錯誤失敗重試網絡問題項目臺灣後發現與時間會員檔案選擇刪除幫助關於]/;
+  const simplifiedMarkers = /[简体语译为开启页么点击标签关闭关设置检查连接保存配置服务商模型密钥缓存输入输出内容对话界面产品数据权限当前默认变量错误失败重试网络问题项目台湾后发现与时间会员档案选择删除帮助关于]/;
+  const englishWords = new Set(['a','an','and','are','as','at','back','be','by','cancel','check','clear','click','close','create','delete','edit','for','from','help','home','in','is','learn','loading','more','new','next','no','of','on','open','or','previous','save','search','settings','submit','the','to','with','yes']);
+  function looksEnglish(text) {
+    if (/[^\x00-\x7F]/.test(text)) return false;
+    const words = text.toLowerCase().match(/[a-z]+/g) || [];
+    return words.length > 0 && words.some(word => englishWords.has(word));
+  }
   function eligible(text) {
     if (text.length < 2 || !/\p{L}/u.test(text) ||
         /https?:\/\/|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|\b(?:sk-|ghp_|github_pat_)[\w-]+|[A-Za-z0-9_-]{35,}/.test(text)) return false;
-    if (targetLanguage.startsWith('zh')) return !/^[\p{Script=Han}\p{P}\p{N}\p{Z}\s]+$/u.test(text);
-    if (targetLanguage === 'en') return !/^[\p{Script=Latin}\p{P}\p{N}\p{Z}\s]+$/u.test(text);
+    if (!/^[\p{Script=Han}\p{P}\p{N}\p{Z}\s]+$/u.test(text)) {
+      return targetLanguage !== 'en' || !looksEnglish(text);
+    }
+    if (targetLanguage === 'zh-CN') return traditionalMarkers.test(text);
+    if (targetLanguage === 'zh-TW') return simplifiedMarkers.test(text);
     return true;
   }
   function partsFor(source) {
