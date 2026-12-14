@@ -78,6 +78,7 @@ async function pageEngine(app) {
     setTimeout: callback => timers.push(callback), clearTimeout() {},
     chrome: { runtime: { sendMessage: message => app.send(message, tab) } }
   });
+  vm.runInContext(loadSource('dictionary.js'), ctx);
   vm.runInContext(loadSource('engine.js'), ctx);
   const engine = ctx.READX_ENGINE;
   engine.start((await app.state()).revision);
@@ -172,6 +173,13 @@ test('language filtering does not skip French or Simplified Chinese sources', as
   assert.equal((await translate('Search')).items[0].target, null);
   assert.equal((await translate('Account')).items[0].target, null);
   assert.equal((await translate('You don’t have access')).items[0].target, null);
+  const { engine } = await pageEngine(app);
+  engine.start(revision, 'en');
+  for (const label of ['Search results', 'Save changes']) {
+    assert.equal(engine.eligible(label), false, label);
+    assert.equal((await translate(label)).items[0].target, null, label);
+  }
+  assert.equal(engine.eligible('Accedi al tuo account'), true);
   assert.equal(app.requests.length, 7);
 });
 

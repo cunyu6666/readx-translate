@@ -40,19 +40,11 @@ function keyFor(source, context, cfg) {
 function contextOK(value) { return typeof value === 'string' && /^(global|linear|workspace|security|review|wiki|customize|automations|settings|sessions):(page|dialog|navigation|control)$/.test(value); }
 const traditionalMarkers = /[簡體語譯為開啟頁麼點擊標籤關閉關設檢連線儲務鑰緩輸內對話產資權當預變數錯誤敗試網絡問題項臺灣後發現與時間會員檔選擇刪幫關於]/;
 const simplifiedMarkers = /[简体语译为开启页么点击标签关闭关设检连线储务钥缓输内对话产资权当预变数错误败试网络问题项台湾后发现与时间会认档选择删帮关]/;
-const englishWords = new Set(['a','an','and','are','as','at','back','be','by','cancel','check','clear','click','close','create','delete','edit','for','from','help','home','in','is','learn','loading','more','new','next','no','of','on','open','or','previous','save','search','settings','submit','the','to','with','yes','account','access','have','you','your','dont','cant','wont','isnt','arent','doesnt','didnt','couldnt','shouldnt','wouldnt','im','ive','ill','youre','youll','youve','weve','its','thats','theres','heres','whats','lets']);
-function looksEnglish(text) {
-  const normalized = text.replace(/[’‘]/g, "'").replace(/[“”]/g, '"');
-  if (/[^\x00-\x7F]/.test(normalized)) return false;
-  const words = normalized.toLowerCase().replace(/([a-z])'([a-z])/g, '$1$2').match(/[a-z]+/g) || [];
-  const matches = words.filter(word => englishWords.has(word)).length;
-  return words.length === 1 ? matches === 1 : matches >= 2;
-}
 function eligible(text, targetLanguage = DEFAULT_TARGET_LANGUAGE) {
   if (typeof text !== 'string' || text.length < 2 || text.length > 1500 || !/\p{L}/u.test(text) ||
       /https?:\/\/|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|\b(?:sk-|ghp_|github_pat_)[\w-]+|[A-Za-z0-9_-]{35,}/.test(text)) return false;
   if (!/^[\p{Script=Han}\p{P}\p{N}\p{Z}\s]+$/u.test(text)) {
-    return targetLanguage !== 'en' || !looksEnglish(text);
+    return targetLanguage !== 'en' || !globalThis.READX_LOOKS_ENGLISH(text);
   }
   if (targetLanguage === 'zh-CN') return traditionalMarkers.test(text);
   if (targetLanguage === 'zh-TW') return simplifiedMarkers.test(text);
