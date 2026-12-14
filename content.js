@@ -356,7 +356,7 @@
       if (document.body) {
         if (retry && translationRevision !== settings.revision) restore();
         translationRevision = settings.revision;
-        dictionary = new Map(Object.entries(globalThis.READX_DICTIONARY));
+        dictionary = new Map(settings.targetLanguage === 'zh-CN' ? Object.entries(globalThis.READX_DICTIONARY) : []);
         for (const [source, target] of Object.entries(settings.customDictionary || {})) {
           if (typeof target === 'string' && source.trim() && target.trim()) dictionary.set(source.trim().replace(/\s+/g, ' '), target.trim());
         }

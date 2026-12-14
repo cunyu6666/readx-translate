@@ -187,7 +187,8 @@ async function invoke(items, cfg, version, attempts) {
   const endpoint = providers.resolveEndpoint(cfg.provider, cfg.endpoint);
   if (!await chrome.permissions.contains(providers.permission(endpoint))) throw new Error('API_PERMISSION_REQUIRED');
   const sources = items.map(item => item.source.toLowerCase());
-  const terms = Object.fromEntries(Object.entries({ ...globalThis.READX_DICTIONARY, ...cfg.customDictionary })
+  const builtInTerms = cfg.targetLanguage === 'zh-CN' ? globalThis.READX_DICTIONARY : {};
+  const terms = Object.fromEntries(Object.entries({ ...builtInTerms, ...cfg.customDictionary })
     .filter(([term]) => {
       const match = term.toLowerCase();
       return sources.some(source => source.includes(match));
