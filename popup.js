@@ -172,7 +172,7 @@ targetLanguage.addEventListener('change', async () => {
   try {
     const reply = await chrome.runtime.sendMessage({ type: 'preferences:save', targetLanguage: selected });
     if (!reply?.ok) throw new Error(reply?.error);
-    renderSettings(await readModel(), provider.value);
+    settings = { ...settings, targetLanguage: selected };
     languageStatus.dataset.tone = 'saved';
     languageStatus.textContent = '目标语言已保存，已开启的页面会按新语言重新翻译。';
   } catch {
