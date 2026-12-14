@@ -78,6 +78,7 @@ async function pageEngine(app) {
     setTimeout: callback => timers.push(callback), clearTimeout() {},
     chrome: { runtime: { sendMessage: message => app.send(message, tab) } }
   });
+  vm.runInContext(loadSource('dictionary.js'), ctx);
   vm.runInContext(loadSource('engine.js'), ctx);
   const engine = ctx.READX_ENGINE;
   engine.start((await app.state()).revision);
@@ -86,7 +87,7 @@ async function pageEngine(app) {
 
 test('existing MiniMax credentials and default-model cache survive upgrading and switching back', async () => {
   const legacy = { endpoint: 'https://api.minimax.cn/anthropic', model: 'MiniMax-M3', apiKey: 'old-key' };
-  const cached = JSON.stringify(['readx', item.context, item.source, 'zh-CN', 'readx-web-2']);
+  const cached = JSON.stringify(['readx', item.context, item.source, 'zh-CN', 'readx-web-3']);
   const storage = { modelConfig: legacy, translationCacheV2: [[cached, '旧译文']] };
   const app = worker(storage, ['https://api.openai.com/*']);
   const read = await app.send({ type: 'config:read' });
@@ -110,6 +111,76 @@ test('existing MiniMax credentials and default-model cache survive upgrading and
   assert.equal((await app.translate()).items[0].target, '旧译文');
   assert.equal(app.requests.length, 1);
   assert.equal(storage.providerSettings.profiles.minimax.apiKey, 'old-key');
+});
+
+test('target language is configurable, prompted explicitly, and separated in cache', async () => {
+  const store = { modelConfig: { apiKey: 'test-key' } };
+  const app = worker(store);
+  let read = await app.send({ type: 'config:read' });
+  assert.equal(read.targetLanguage, 'zh-CN');
+  assert.equal(read.enabled, false);
+
+  await app.translate();
+  assert.match(app.requests[0].body.system, /natural Simplified Chinese/);
+  assert.match(app.requests[0].body.system, /Never output Traditional Chinese variants/);
+
+  assert.deepEqual(await app.send({ type: 'preferences:save', targetLanguage: 'invalid' }), { ok: true });
+  read = await app.send({ type: 'config:read' });
+  assert.equal(read.targetLanguage, 'zh-CN');
+
+  assert.deepEqual(await app.send({ type: 'preferences:save', targetLanguage: 'zh-TW' }), { ok: true });
+  read = await app.send({ type: 'config:read' });
+  assert.equal(read.targetLanguage, 'zh-TW');
+  await app.translate();
+  assert.match(app.requests[1].body.system, /natural Traditional Chinese/);
+  assert.match(app.requests[1].body.system, /Never output Simplified Chinese variants/);
+  assert.deepEqual(store.translationCacheV2.map(([key]) => JSON.parse(key)[3]), ['zh-CN', 'zh-TW']);
+  const state = await app.state();
+  assert.equal(state.enabled, false);
+  assert.equal(state.targetLanguage, 'zh-TW');
+});
+
+test('language filtering does not skip French or Simplified Chinese sources', async () => {
+  const app = worker({ modelConfig: { apiKey: 'test-key' } });
+  const revision = (await app.state()).revision;
+  const translate = source => app.send({ type: 'translate',
+    items: [{ source, context: item.context }], revision }, tab);
+
+  assert.equal((await translate('配置')).items[0].target, null);
+  assert.equal(app.requests.length, 0);
+  assert.equal((await translate('成員')).items[0].target, '示例');
+  assert.equal(app.requests.length, 1);
+
+  await app.send({ type: 'preferences:save', targetLanguage: 'zh-TW' });
+  assert.equal((await translate('关闭')).items[0].target, '示例');
+  assert.equal(app.requests.length, 2);
+  assert.equal((await translate('默认')).items[0].target, '示例');
+  assert.equal(app.requests.length, 3);
+  assert.equal((await translate('配置')).items[0].target, null);
+  assert.equal(app.requests.length, 3);
+  assert.equal((await translate('Search results')).items[0].target, '示例');
+  assert.equal(app.requests.length, 4);
+  const traditionalInput = JSON.parse(app.requests.at(-1).body.messages.at(-1).content);
+  assert.deepEqual(traditionalInput.glossary, {});
+
+  await app.send({ type: 'preferences:save', targetLanguage: 'en' });
+  assert.equal((await translate('Recherche')).items[0].target, '示例');
+  assert.equal(app.requests.length, 5);
+  assert.equal((await translate('Im Warenkorb')).items[0].target, '示例');
+  assert.equal(app.requests.length, 6);
+  assert.equal((await translate('Accedi al tuo account')).items[0].target, '示例');
+  assert.equal(app.requests.length, 7);
+  assert.equal((await translate('Search')).items[0].target, null);
+  assert.equal((await translate('Account')).items[0].target, null);
+  assert.equal((await translate('You don’t have access')).items[0].target, null);
+  const { engine } = await pageEngine(app);
+  engine.start(revision, 'en');
+  for (const label of ['Search results', 'Save changes']) {
+    assert.equal(engine.eligible(label), false, label);
+    assert.equal((await translate(label)).items[0].target, null, label);
+  }
+  assert.equal(engine.eligible('Accedi al tuo account'), true);
+  assert.equal(app.requests.length, 7);
 });
 
 test('Anthropic and MiniMax use different authentication, with a shared Messages response parser', async () => {

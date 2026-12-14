@@ -8,13 +8,22 @@
   let paused = true;
   let generation = 0;
   let revision;
+  let targetLanguage = 'zh-CN';
   let timer = null;
   let busy = false;
   let stoppedBy = null;
-  function keyFor(source, context) { return JSON.stringify(['readx', context, source, 'zh-CN', 'readx-web-2']); }
+  function keyFor(source, context) { return JSON.stringify(['readx', context, source, targetLanguage, 'readx-web-3']); }
+  const traditionalMarkers = /[簡體語譯為開啟頁麼點擊標籤關閉關設檢連線儲務鑰緩輸內對話產資權當預變數錯誤敗試網絡問題項臺灣後發現與時間會員檔選擇刪幫關於]/;
+  const simplifiedMarkers = /[简体语译为开启页么点击标签关闭关设检连线储务钥缓输内对话产资权当预变数错误败试网络问题项台湾后发现与时间会认档选择删帮关]/;
   function eligible(text) {
-    return text.length >= 2 && /\p{L}/u.test(text) &&
-      !/^[\p{Script=Han}\p{P}\p{N}\p{Z}\s]+$/u.test(text) && !/https?:\/\/|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|\b(?:sk-|ghp_|github_pat_)[\w-]+|[A-Za-z0-9_-]{35,}/.test(text);
+    if (text.length < 2 || !/\p{L}/u.test(text) ||
+        /https?:\/\/|[\w.+-]+@[\w.-]+\.[A-Za-z]{2,}|\b(?:sk-|ghp_|github_pat_)[\w-]+|[A-Za-z0-9_-]{35,}/.test(text)) return false;
+    if (!/^[\p{Script=Han}\p{P}\p{N}\p{Z}\s]+$/u.test(text)) {
+      return targetLanguage !== 'en' || !globalThis.READX_LOOKS_ENGLISH(text);
+    }
+    if (targetLanguage === 'zh-CN') return traditionalMarkers.test(text);
+    if (targetLanguage === 'zh-TW') return simplifiedMarkers.test(text);
+    return true;
   }
   function partsFor(source) {
     const parts = [];
@@ -79,9 +88,10 @@
   }
   globalThis.READX_ENGINE = {
     eligible(source) { return partsFor(source).some(part => eligible(part.trim())); },
-    start(nextRevision) {
-      if (revision !== nextRevision) cache.clear();
+    start(nextRevision, nextLanguage = 'zh-CN') {
+      if (revision !== nextRevision || targetLanguage !== nextLanguage) cache.clear();
       revision = nextRevision;
+      targetLanguage = nextLanguage;
       paused = false;
     },
     clearMemory() { cache.clear(); },

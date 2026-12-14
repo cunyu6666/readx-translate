@@ -5,7 +5,7 @@ const status = document.querySelector('#status');
 chrome.storage.local.get({ customDictionary: {} }).then(settings => {
   editor.value = Object.entries(settings.customDictionary || {}).map(([source, target]) => `${source} = ${target}`).join('\n');
   save.disabled = false;
-  status.textContent = '打开网页，点击工具栏的 ReadX 图标即可翻译。';
+  status.textContent = '打开网页，点击工具栏的 ReadX 图标开启翻译；开启后新页面会自动翻译。';
 }).catch(() => { status.textContent = '读取设置失败，请重新打开设置。'; });
 save.addEventListener('click', async () => {
   const customDictionary = Object.create(null);
@@ -35,6 +35,8 @@ save.addEventListener('click', async () => {
 });
 
 const providers = globalThis.READX_PROVIDERS;
+const targetLanguage = document.querySelector('#target-language');
+const languageStatus = document.querySelector('#language-status');
 const provider = document.querySelector('#provider');
 const activeProvider = document.querySelector('#active-provider');
 const endpoint = document.querySelector('#endpoint');
@@ -90,6 +92,7 @@ function syncModelControls() {
   checkModel.disabled = locked || pendingChange;
   removeKey.disabled = locked || !savedKey;
   provider.disabled = keyInput.readOnly = model.readOnly = locked;
+  targetLanguage.disabled = locked;
   endpoint.readOnly = locked || Boolean(preset.endpoint);
   keyInput.placeholder = retainsKey ? '已保存，留空保留现有密钥' : '粘贴所选服务商的 API Key';
   document.querySelector('#key-state').textContent = retainsKey ? '此服务商的密钥已保存。' :
@@ -119,6 +122,7 @@ function showProvider() {
 }
 function renderSettings(reply, selected = reply.activeProvider) {
   settings = reply;
+  targetLanguage.value = reply.targetLanguage || 'zh-CN';
   provider.value = selected;
   activeProvider.textContent = `当前服务商：${providers.presets[reply.activeProvider].label}`;
   showProvider();
@@ -129,7 +133,7 @@ function showReturn(valid) {
   returnEntry.hidden = !hasSource;
   returnPage.hidden = !hasKey || !valid;
   returnHint.textContent = valid
-    ? hasKey ? '返回后请点击工具栏 ReadX 图标。保存配置不会自动翻译。' : '保存后可返回原标签页，再点击工具栏 ReadX 图标。'
+    ? hasKey ? '返回后请点击工具栏 ReadX 图标开启翻译。开启后，新页面会自动翻译。' : '保存后可返回原标签页，再点击工具栏 ReadX 图标。'
     : '原标签页已关闭或发生变化。请打开要翻译的网页，再点击工具栏 ReadX 图标。';
 }
 async function refreshSource() {
@@ -158,6 +162,25 @@ readModel().then(reply => {
 }).catch(() => feedback('读取模型配置失败。如果刚更新过 ReadX，请在 chrome://extensions 点击 ReadX 的「重新加载」，再打开设置。', 'error'));
 for (const field of [endpoint, keyInput, model]) field.addEventListener('input', () => { feedback(''); syncModelControls(); });
 provider.addEventListener('change', () => { feedback(''); showProvider(); });
+targetLanguage.addEventListener('change', async () => {
+  if (busy || !settings || targetLanguage.value === settings.targetLanguage) return;
+  const selected = targetLanguage.value;
+  busy = 'language';
+  syncModelControls();
+  languageStatus.dataset.tone = '';
+  languageStatus.textContent = '正在保存目标语言…';
+  try {
+    const reply = await chrome.runtime.sendMessage({ type: 'preferences:save', targetLanguage: selected });
+    if (!reply?.ok) throw new Error(reply?.error);
+    settings = { ...settings, targetLanguage: selected };
+    languageStatus.dataset.tone = 'saved';
+    languageStatus.textContent = '目标语言已保存，已开启的页面会按新语言重新翻译。';
+  } catch {
+    targetLanguage.value = settings.targetLanguage || 'zh-CN';
+    languageStatus.dataset.tone = 'error';
+    languageStatus.textContent = '保存目标语言失败，请重试。';
+  } finally { busy = ''; syncModelControls(); }
+});
 
 async function writeModel(remove = false) {
   if (busy || (remove ? removeKey.disabled : saveModel.disabled)) return;
@@ -174,7 +197,7 @@ async function writeModel(remove = false) {
     if (!reply?.ok) throw new Error(reply?.error);
     renderSettings(await readModel(), id);
     feedback(remove ? '已删除密钥。已翻译页面仍可恢复原文。'
-      : '配置已保存。请回到网页点击 ReadX 图标，保存不会自动翻译。', 'saved');
+      : '配置已保存。请回到网页点击 ReadX 图标开启翻译；开启后新页面会自动翻译。', 'saved');
     refreshSource();
   } catch (error) {
     feedback(remove ? '删除失败，请重试。' : `未保存。${errorMessage(error.message)}`, 'error');

@@ -2,7 +2,7 @@
 
 # ReadX
 
-ReadX is a Chrome extension that translates the current web page into Simplified Chinese. Click its toolbar icon to translate the page in place. Click it again to restore the original.
+ReadX is a Chrome extension that translates web pages into your selected target language, with Simplified Chinese as the default. Click its toolbar icon once to turn translation on; new pages then translate automatically. Click it again to turn translation off and restore the original.
 
 ## What it translates
 
@@ -18,13 +18,13 @@ You’ll need Chrome 120 or later and an API key from a supported provider. Read
 2. Open `chrome://extensions`, turn on **Developer mode**, and choose **Load unpacked**. Select the extracted folder that contains the extension manifest.
 3. Pin **ReadX** to the Chrome toolbar. Open a regular web page and click ReadX to open its settings.
 4. Select a provider, enter its API key and model, and save the configuration. Allow Chrome to access the selected API domain when prompted. MiniMax China with `MiniMax-M3` is the default.
-5. Return to the page and click ReadX to translate. Click again to restore the original. Translation is enabled per page, so click again after a reload or on a newly opened page.
+5. Return to the page and click ReadX to turn translation on. Reloaded, newly opened, and same-page SPA routes translate automatically while it is on. Click ReadX again to turn translation off and restore translated pages.
 
 Right-click the toolbar icon to open ReadX Settings or retry translation on the current page.
 
 ## Providers
 
-ReadX includes presets for MiniMax China, Anthropic, OpenAI, DeepSeek, Qwen through DashScope China, Kimi Global, and Google Gemini through its OpenAI-compatible API. You can edit the model for each preset.
+ReadX includes presets for MiniMax China, Anthropic, OpenAI, DeepSeek, Qwen through DashScope China, Kimi Global, and Google Gemini through its OpenAI-compatible API. You can edit the model for each preset. ReadX Settings also lets you choose Simplified Chinese, Traditional Chinese, or English as the target language; translations are cached separately by language.
 
 For another region, gateway, or compatible service, choose a custom provider and enter its full HTTPS request URL.
 
@@ -35,13 +35,13 @@ For another region, gateway, or compatible service, choose a custom provider and
 
 Each provider keeps its own saved configuration and key. Select a provider and save to activate it. Leave the key field empty to retain the saved key for the same endpoint. Changing a custom endpoint requires a key for that endpoint. Use **Check connection** after saving to translate one sample phrase.
 
-Upgrading preserves the existing MiniMax configuration and glossary. Changing providers cancels pending translation requests. You can restore the original page or retry translation from the toolbar menu. Cached translations are separated by provider, endpoint, and model.
+Upgrading preserves the existing MiniMax configuration and glossary. Changing providers cancels pending translation requests. You can restore the original page or retry translation from the toolbar menu. Cached translations are separated by target language, provider, endpoint, and model.
 
 The provider presets and protocol separation are inspired by [CC Switch](https://github.com/farion1231/cc-switch).
 
 ## Translation data
 
-ReadX uses Chrome’s temporary access to the active tab when you click its icon. For model requests, it sends selected page text, a category such as navigation or body text, and relevant glossary entries to the active provider. These requests can use your provider’s quota. Full HTML, page URLs, cookies, and input values are excluded from the translation payload. Chrome requests optional host access for the selected API domain when you save a configuration.
+ReadX runs its content script on regular HTTP and HTTPS pages so it can continue translation after navigation while translation is on. It does not send page text to a provider unless you have configured a key and turned translation on. For model requests, it sends selected page text, a category such as navigation or body text, and relevant glossary entries to the active provider. These requests can use your provider’s quota. Full HTML, page URLs, cookies, and input values are excluded from the translation payload. Chrome requests optional host access for the selected API domain when you save a configuration.
 
 API keys and the cache of original text and translations are stored locally in Chrome’s extension storage. Content scripts receive sanitized settings without API keys. You can delete each provider’s key and clear the cache from ReadX Settings.
 

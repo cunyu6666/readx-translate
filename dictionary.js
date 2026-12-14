@@ -1,3 +1,24 @@
+(() => {
+  const englishWords = new Set([
+    'a', 'an', 'and', 'are', 'as', 'at', 'be', 'by', 'for', 'from', 'have', 'in', 'is',
+    'of', 'on', 'or', 'the', 'to', 'with', 'you', 'your', 'yes', 'no',
+    'access', 'account', 'back', 'cancel', 'changes', 'check', 'clear', 'click', 'close',
+    'create', 'delete', 'edit', 'help', 'home', 'learn', 'loading', 'more', 'new', 'next',
+    'open', 'previous', 'results', 'save', 'search', 'settings', 'submit',
+    "don't", "can't", "won't", "isn't", "aren't", "doesn't", "didn't", "couldn't",
+    "shouldn't", "wouldn't", "i'm", "i've", "i'll", "you're", "you'll", "you've",
+    "we've", "it's", "that's", "there's", "here's", "what's", "let's"
+  ]);
+  globalThis.READX_LOOKS_ENGLISH = text => {
+    const normalized = text.replace(/[’‘]/g, "'").replace(/[“”]/g, '"');
+    if (/[^\x00-\x7F]/.test(normalized)) return false;
+    const words = normalized.toLowerCase().match(/[a-z]+(?:'[a-z]+)*/g) || [];
+    // One borrowed word like "account" is weak evidence in a longer label.
+    if (words.length === 1) return englishWords.has(words[0]);
+    return words.filter(word => englishWords.has(word)).length >= 2;
+  };
+})();
+
 globalThis.READX_DICTIONARY = Object.freeze({
   "Save": "保存",
   "Cancel": "取消",
