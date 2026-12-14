@@ -40,10 +40,11 @@ function keyFor(source, context, cfg) {
 function contextOK(value) { return typeof value === 'string' && /^(global|linear|workspace|security|review|wiki|customize|automations|settings|sessions):(page|dialog|navigation|control)$/.test(value); }
 const traditionalMarkers = /[簡體語譯為開啟頁麼點擊標籤關閉關設檢連線儲務鑰緩輸內對話產資權當預變數錯誤敗試網絡問題項臺灣後發現與時間會檔選擇刪幫關於]/;
 const simplifiedMarkers = /[简体语译为开启页么点击标签关闭关设检连线储务钥缓输内对话产资权当预变数错误败试网络问题项台湾后发现与时间会档选择删帮关]/;
-const englishWords = new Set(['a','an','and','are','as','at','back','be','by','cancel','check','clear','click','close','create','delete','edit','for','from','help','home','in','is','learn','loading','more','new','next','no','of','on','open','or','previous','save','search','settings','submit','the','to','with','yes']);
+const englishWords = new Set(['a','an','and','are','as','at','back','be','by','cancel','check','clear','click','close','create','delete','edit','for','from','help','home','in','is','learn','loading','more','new','next','no','of','on','open','or','previous','save','search','settings','submit','the','to','with','yes','account','access','have','you','your','dont','cant','wont','isnt','arent','doesnt','didnt','couldnt','shouldnt','wouldnt','im','ive','ill','youre','youll','youve','weve','its','thats','theres','heres','whats','lets']);
 function looksEnglish(text) {
-  if (/[^\x00-\x7F]/.test(text)) return false;
-  const words = text.toLowerCase().match(/[a-z]+/g) || [];
+  const normalized = text.replace(/[’‘]/g, "'").replace(/[“”]/g, '"');
+  if (/[^\x00-\x7F]/.test(normalized)) return false;
+  const words = normalized.toLowerCase().replace(/([a-z])'([a-z])/g, '$1$2').match(/[a-z]+/g) || [];
   return words.length > 0 && words.some(word => englishWords.has(word));
 }
 function eligible(text, targetLanguage = DEFAULT_TARGET_LANGUAGE) {

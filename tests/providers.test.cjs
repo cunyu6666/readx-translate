@@ -162,6 +162,8 @@ test('language filtering does not skip French or Simplified Chinese sources', as
   assert.equal((await translate('Recherche')).items[0].target, '示例');
   assert.equal(app.requests.length, 3);
   assert.equal((await translate('Search')).items[0].target, null);
+  assert.equal((await translate('Account')).items[0].target, null);
+  assert.equal((await translate('You don’t have access')).items[0].target, null);
   assert.equal(app.requests.length, 3);
 });
 
